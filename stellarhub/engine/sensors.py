@@ -8,6 +8,8 @@ give nothing, StellarHub takes the reading from a monitor that is already runnin
 - HWiNFO, with "Shared Memory Support" on (Global\\HWiNFO_SENS_SM2)
 - Core Temp (its shared memory, CoreTempMappingObject)
 - LibreHardwareMonitor or OpenHardwareMonitor (their WMI namespaces)
+- on AMD processors with Radeon graphics, AMD's own display driver library (engine/adl.py), which reports the
+  processor's temperature for its integrated graphics
 
 Everything here is read-only and quick; nothing is installed or started.
 """
@@ -53,8 +55,8 @@ def hwinfo():
     if not head or head[:4] not in (b"SiWH", b"HWiS"):
         return None
     off_r, size_r, num_r = struct.unpack_from("<III", head, 32)
-    if not (0 < num_r < 10000 and 300 <= size_r < 4096):
-        return None
+    if not (0 < num_r < 10000 and 300 <= size_r < 4096 and 44 <= off_r < (1 << 22)):
+        return None  # a header being rewritten (or not HWiNFO's): no read of gigabytes past the block
     data = _read_shared(HWINFO_NAME, off_r + size_r * num_r)
     if not data:
         return None
@@ -127,6 +129,38 @@ def wmi_monitor():
     return None
 
 
+_amd = {"adl": None, "names": None, "at": -1e9}
+
+
+def _amd_dgpu_asleep():
+    """True while a dedicated AMD card is powered down (D3), read through SetupAPI without waking it."""
+    from .telemetry import _display_power_states, gpu_kind
+    return any(s > 1 for n, s in _display_power_states().items()
+               if gpu_kind(n) == "discrete" and ("amd" in (n or "").lower() or "radeon" in (n or "").lower()))
+
+
+def amd_apu():
+    """An AMD processor with Radeon graphics (an APU, or a Ryzen 7000/9000 desktop with its graphics in use and AMD's
+    driver installed): AMD's own display library reports the processor's temperature (engine/adl.py, PMLog sensor
+    TEMPERATURE_CPU). Only the integrated adapter is asked, never a dedicated card that may be asleep."""
+    now = time.monotonic()
+    if _amd["names"] is None or now - _amd["at"] > 300:
+        from .telemetry import _adapters, gpu_kind
+        _amd["names"] = [n for _k, n in _adapters() if gpu_kind(n) == "integrated" and ("amd" in n.lower() or "radeon" in n.lower())]
+        _amd["at"] = now
+    if not _amd["names"]:
+        return None
+    if _amd["adl"] is None:
+        from .adl import Adl
+        _amd["adl"] = Adl()
+    if _amd["adl"].missing:
+        return None
+    if _amd["adl"].ctx is None and _amd_dgpu_asleep():
+        return None  # opening ADL lists every AMD adapter: not while a dedicated Radeon sleeps (it is asked again later)
+    t = _amd["adl"].cpu_temp(_amd["names"])
+    return round(t) if _ok(t) else None
+
+
 _last = {"at": -1e9, "val": (None, None)}
 
 
@@ -155,5 +189,12 @@ def cpu_temp(max_age=2.0):
             r = None
         if r:
             val = r
+        else:
+            try:
+                t = amd_apu()
+            except Exception:
+                t = None
+            if t is not None:
+                val = (t, "AMD Software")
     _last.update(at=time.monotonic(), val=val)
     return val

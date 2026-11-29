@@ -264,5 +264,6 @@
   "benchmark|Copy": "Копирование",
   "benchmark|Both": "Оба",
   "Benchmark Testing": "Тестирование производительности",
-  "This is your only result so far. Run the test again to see how it changes over time.": "Пока это единственный результат. Запустите тест ещё раз, чтобы сравнить показатели со временем."
+  "This is your only result so far. Run the test again to see how it changes over time.": "Пока это единственный результат. Запустите тест ещё раз, чтобы сравнить показатели со временем.",
+  "The result could not be deleted.": "Не удалось удалить результат."
 }

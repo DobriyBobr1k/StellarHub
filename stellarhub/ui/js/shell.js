@@ -5,6 +5,10 @@ const { $, $$, ROOT, state, Spring, EASE, anim, assemble, tickers, ic, MODS, mod
 const S = () => state.settings;
 
 /* ================= stars ================= */
+/* Light mode (3.0.0) draws a daylight sky instead (drawDaylight below): no moving stars, no twinkle, no shooting stars,
+   no warp streaks; with Stardust on, each light theme's own sky (a chart sheet, a dawn sky, a dome), drawn on change only. */
+SH.icons.add({ sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4"/>',
+  moon: '<path d="M19.5 14.6A8 8 0 0 1 9.4 4.5a8 8 0 1 0 10.1 10.1Z"/>' });
 const cv = $('#stars'), cx = cv.getContext('2d'); let SW = 0, SH_ = 0, DPR = 1;
 let stars = [];
 const star = () => ({ x: Math.random(), y: Math.random(), z: .15 + Math.random() * .85, r: Math.random() * 1.1 + .25, p: Math.random() * 6.28, tw: .4 + Math.random() * 1.4 });
@@ -41,6 +45,7 @@ function drawStars(dt, t) {
   if (!Number.isFinite(warp.v)) warp.set(0);
   mouse.x.step(dt); mouse.y.step(dt); warp.step(dt); starAlpha.t = S().stars ? 1 : 0; starAlpha.step(dt);
   if (starAlpha.v < .01) { if (!starCleared) { cx.setTransform(DPR, 0, 0, DPR, 0, 0); cx.clearRect(0, 0, SW, SH_); starCleared = true; } return; }
+  if (ROOT.dataset.mode === 'light') { drawDaylight(); return; }
   /* The stars drift less than 10 px per second and twinkle slowly: redrawing the whole canvas every frame buys
      nothing. They are redrawn at 25 fps (10 fps on battery) unless something quick happens (camera flight, mouse
      depth, a shooting star), and a still canvas costs the compositor nothing. */
@@ -94,6 +99,126 @@ function drawStars(dt, t) {
   }
   cx.globalAlpha = 1;
 }
+/* The daylight sky (3.0.0): each light theme draws its own, and only when something changed (size, look, theme, the
+   setting fading in or out, mouse depth crossing a whole pixel); otherwise this returns at once and the canvas stays as
+   it is: nothing per frame. The panels float over it (their glass lets a little of it through).
+   Star chart (Deep space by day): a plotting sheet, a blue-ink grid with a major line every five squares, a ruled border
+     with ticks and hour marks, the ecliptic dashed in the accent, and the constellations in ink, each star a dot sized
+     by its brightness with a ring of bare paper around it, as printed charts do.
+   Dawn (Dusk by day): no grid; the last stars of the night, fading toward the horizon, and the morning star low down.
+   Zenith (Eclipse by day): the rings and spokes of a sky dome around the window's centre, a ring of degree ticks, and
+     crisp hairline constellations.
+   The figures are real constellations, simplified: [x, y, magnitude] in units of the figure, the lines join stars. */
+const FIGS = [
+  /* Big Dipper: in the free middle of the header band, under the top bar */
+  { x: .62, y: .07, min: 68, s: .82, dawn: 1, st: [[0, 0, 1.8], [.05, .55, 2.3], [.75, .75, 2.4], [.85, .35, 3.3], [1.45, .4, 1.8], [1.95, .35, 2.2], [2.5, .7, 1.9]], ln: [[0, 1], [1, 2], [2, 3], [3, 0], [3, 4], [4, 5], [5, 6]] },
+  /* Orion: low on the left, beside the dock */
+  { x: .07, b: .1, s: .5, st: [[0, 0, .5], [1.25, .15, 1.6], [.45, 1.05, 1.8], [.65, 1, 1.7], [.85, .93, 2.2], [.2, 1.9, 2.1], [1.35, 1.75, .2], [.68, -.45, 3.4]], ln: [[0, 7], [7, 1], [0, 2], [1, 4], [2, 3], [3, 4], [2, 5], [4, 6]] },
+  /* Lyra: low, left of the dock */
+  { x: .21, b: .092, s: .78, st: [[0, 0, 0], [.32, .3, 4.3], [.62, .38, 4.2], [.55, .98, 3.2], [.25, .9, 3.5]], ln: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 1]] },
+  /* Leo: low on the right, beside the dock */
+  { x: .755, b: .085, s: .62, st: [[0, 1, 1.4], [.08, .62, 3.5], [.3, .36, 2], [.24, .1, 3.4], [.5, -.05, 3.9], [.66, .12, 3], [1.4, .42, 2.6], [1.45, .86, 3.3], [2.05, .72, 2.1]], ln: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [2, 6], [6, 8], [8, 7], [7, 0], [6, 7]] },
+  /* under the glass: Cassiopeia, Cygnus, the Southern Cross */
+  { x: .8, y: .3, s: 1, dawn: 1, st: [[0, .2, 2.3], [.5, .75, 2.2], [1, .35, 2.5], [1.45, .8, 2.7], [1.9, .1, 3.4]], ln: [[0, 1], [1, 2], [2, 3], [3, 4]] },
+  { x: .26, y: .3, s: 1, dawn: 1, st: [[0, 0, 1.3], [.55, .55, 2.2], [1.45, 1.45, 3.1], [.05, 1, 2.5], [1.05, .05, 2.9]], ln: [[0, 1], [1, 2], [3, 1], [1, 4]] },
+  { x: .56, y: .58, s: .9, st: [[0, 0, 1.6], [.1, 1.3, .8], [-.48, .62, 1.3], [.42, .45, 2.8], [.12, .8, 3.6]], ln: [[0, 1], [2, 3]] },
+];
+let field = null, dayKey = '', sky = null;
+const readSky = () => { const cs = getComputedStyle(ROOT), g = k => cs.getPropertyValue(k).trim();
+  sky = { theme: ROOT.dataset.theme || 'deep', ink: g('--sky-ink') || g('--ink') || '#1F2B4A', grid: g('--sky-grid') || 'rgba(52,90,150,.085)', grid2: g('--sky-grid2') || 'rgba(52,90,150,.17)', mark: g('--accent') || '#BE3F2F', font: g('--text') || 'sans-serif' }; };
+SH.on('look', readSky);
+function makeField() {
+  let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  field = Array.from({ length: 90 }, () => [rnd(), rnd(), 3.6 + rnd() * 2]);
+}
+const magR = m => Math.max(.55, 2.5 - m * .4);
+function drawDaylight() {
+  if (!field) makeField();
+  if (!sky) readSky();
+  const st = S(), par = st.parallax && SH.effInt() !== 'min' && !state.lite ? 1 : 0;
+  const ox = Math.round(mouse.x.v * 4 * par), oy = Math.round(mouse.y.v * 3 * par), al = starAlpha.v;
+  const key = `${SW}x${SH_}|${DPR}|${ox}|${oy}|${al.toFixed(2)}|${sky.theme}|${sky.ink}|${sky.grid}|${sky.mark}`;
+  if (!starDirty && key === dayKey) return;
+  starDirty = false; starCleared = false; dayKey = key;
+  cx.setTransform(DPR, 0, 0, DPR, 0, 0); cx.clearRect(0, 0, SW, SH_); cx.globalAlpha = 1; cx.setLineDash([]);
+  const W = SW, H = SH_, hair = 1 / DPR, px = v => (Math.round(v * DPR) + .5) / DPR;  /* one device pixel, on the pixel */
+  const u = Math.max(40, Math.min(80, Math.min(W, H) * .07)), theme = sky.theme;
+  /* the sheet */
+  if (theme === 'deep') {
+    const cell = 24, major = cell * 5, x0 = (W / 2) % major, y0 = (H / 2) % major;
+    const isMajor = (v, o) => Math.abs(Math.round((v - o) / cell) % 5) === 0;
+    cx.lineWidth = hair;
+    for (const [col, maj] of [[sky.grid, false], [sky.grid2, true]]) {
+      cx.strokeStyle = col; cx.globalAlpha = al; cx.beginPath();
+      for (let x = x0 % cell; x < W; x += cell) if (isMajor(x, x0) === maj) { cx.moveTo(px(x), 0); cx.lineTo(px(x), H); }
+      for (let y = y0 % cell; y < H; y += cell) if (isMajor(y, y0) === maj) { cx.moveTo(0, px(y)); cx.lineTo(W, px(y)); }
+      cx.stroke();
+    }
+    /* the ruled border: a double line, ticks on every square, longer ones on the majors, the hours along the foot */
+    const i1 = 7, i2 = 10, box = i => [px(i), px(i), Math.round((W - 2 * i) * DPR) / DPR, Math.round((H - 2 * i) * DPR) / DPR];
+    cx.strokeStyle = sky.ink; cx.globalAlpha = .26 * al; cx.strokeRect(...box(i1));
+    cx.globalAlpha = .14 * al; cx.strokeRect(...box(i2));
+    cx.globalAlpha = .22 * al; cx.beginPath();
+    for (let x = x0 % cell; x < W; x += cell) { if (x < i2 + 2 || x > W - i2 - 2) continue; const l = isMajor(x, x0) ? 6 : 3; cx.moveTo(px(x), i2); cx.lineTo(px(x), i2 + l); cx.moveTo(px(x), H - i2); cx.lineTo(px(x), H - i2 - l); }
+    for (let y = y0 % cell; y < H; y += cell) { if (y < i2 + 2 || y > H - i2 - 2) continue; const l = isMajor(y, y0) ? 6 : 3; cx.moveTo(i2, px(y)); cx.lineTo(i2 + l, px(y)); cx.moveTo(W - i2, px(y)); cx.lineTo(W - i2 - l, px(y)); }
+    cx.stroke();
+    /* right ascension grows to the east, which is to the left on a sky chart: 12h on the middle line */
+    cx.fillStyle = sky.ink; cx.globalAlpha = .42 * al; cx.font = `500 9.5px ${sky.font}`; cx.textAlign = 'left'; cx.textBaseline = 'alphabetic';
+    for (let x = x0; x < W - 60; x += major) if (x > 60) cx.fillText(`${((12 - Math.round((x - W / 2) / major)) % 24 + 24) % 24}h`, x + 3, H - i2 - 5);
+    /* the ecliptic: high over the header's free middle, low beside the dock */
+    cx.strokeStyle = sky.mark; cx.globalAlpha = .34 * al; cx.lineWidth = 1; cx.setLineDash([6, 5]);
+    cx.beginPath(); for (let x = 0; x <= W + 8; x += 8) { const y = H * (.52 - .4 * Math.cos(2 * Math.PI * (x / W - .6))); x ? cx.lineTo(x, y) : cx.moveTo(x, y); } cx.stroke();
+    cx.setLineDash([]);
+  } else if (theme === 'eclipse') {
+    /* the dome seen from below: the zenith in the middle, a ring every 15 degrees down to the horizon, a spoke every 30 */
+    const c0 = W / 2, c1 = H * .5, R = Math.hypot(W / 2, H / 2) * 1.02, n = 6;
+    cx.lineWidth = hair; cx.globalAlpha = al;
+    cx.strokeStyle = sky.grid; cx.beginPath();
+    for (let k = 1; k <= n; k++) { const r = R * k / n; cx.moveTo(c0 + r, c1); cx.arc(c0, c1, r, 0, 6.2832); }
+    for (let a = 0; a < 12; a++) { const t = a * Math.PI / 6, r0 = R / n; cx.moveTo(c0 + Math.cos(t) * r0, c1 + Math.sin(t) * r0); cx.lineTo(c0 + Math.cos(t) * R, c1 + Math.sin(t) * R); }
+    cx.stroke();
+    /* degree ticks on the 30 degree ring, every 5 degrees of azimuth, longer every 30 */
+    const rt = R * 4 / n; cx.strokeStyle = sky.grid2; cx.beginPath();
+    for (let d = 0; d < 360; d += 5) { const t = d * Math.PI / 180, l = d % 30 ? 4 : 9; cx.moveTo(c0 + Math.cos(t) * rt, c1 + Math.sin(t) * rt); cx.lineTo(c0 + Math.cos(t) * (rt + l), c1 + Math.sin(t) * (rt + l)); }
+    cx.stroke();
+    /* the zenith itself: a small cross */
+    cx.globalAlpha = .3 * al; cx.strokeStyle = sky.ink; cx.beginPath(); cx.moveTo(c0 - 5, c1); cx.lineTo(c0 + 5, c1); cx.moveTo(c0, c1 - 5); cx.lineTo(c0, c1 + 5); cx.stroke();
+  }
+  /* the stars: a field of faint ones, then the figures; Dawn keeps the bright ones high up, fading toward the horizon */
+  const dawn = theme === 'dusk', fade = y => dawn ? Math.max(0, 1 - y / (H * .72)) ** 1.4 : 1;
+  const lineA = theme === 'deep' ? .3 : dawn ? .2 : .26, dotA = theme === 'deep' ? .62 : dawn ? .5 : .66, ring = theme === 'deep' ? 2.2 : 1.4;
+  cx.fillStyle = cx.strokeStyle = sky.ink; cx.lineCap = 'round'; cx.lineJoin = 'round';
+  for (const [fx, fy, m] of field) {
+    const x = fx * W - ox * .5, y = fy * H - oy * .5, a = fade(y) * al * (dawn ? .45 : .34);
+    if (a < .01) continue;
+    cx.globalAlpha = a; cx.beginPath(); cx.arc(x, y, magR(m), 0, 6.2832); cx.fill();
+  }
+  for (const f of FIGS) {
+    if (dawn && !f.dawn) continue;
+    const s = u * f.s, low = f.b != null, top = low ? H * (1 - f.b) : Math.max(f.min || 0, H * f.y), bx = W * f.x - ox, by = top - oy;
+    const P = f.st.map(([x, y, m]) => [bx + x * s, by + y * s, m]);
+    const k = fade(by + s);
+    if (k < .02) continue;
+    cx.lineWidth = theme === 'deep' ? .85 : .75; cx.globalAlpha = lineA * k * al;
+    cx.beginPath(); for (const [i, j] of f.ln) { cx.moveTo(P[i][0], P[i][1]); cx.lineTo(P[j][0], P[j][1]); } cx.stroke();
+    /* a ring of bare sky around each star, where the lines stop */
+    cx.globalCompositeOperation = 'destination-out'; cx.globalAlpha = 1;
+    for (const [x, y, m] of P) { cx.beginPath(); cx.arc(x, y, magR(m) + ring, 0, 6.2832); cx.fill(); }
+    cx.globalCompositeOperation = 'source-over'; cx.globalAlpha = dotA * k * al;
+    for (const [x, y, m] of P) { cx.beginPath(); cx.arc(x, y, magR(m), 0, 6.2832); cx.fill(); }
+  }
+  if (dawn) {
+    /* the morning star, low in the east: a warm glow, a white core in a fine ring and four rays, the long ones upright */
+    const x = W * .135 - ox, y = H - Math.min(96, H * .1) - oy, g = cx.createRadialGradient(x, y, 0, x, y, 30);
+    g.addColorStop(0, 'rgba(255,246,236,1)'); g.addColorStop(.3, 'rgba(255,226,196,.55)'); g.addColorStop(1, 'rgba(255,226,196,0)');
+    cx.globalAlpha = al; cx.fillStyle = g; cx.beginPath(); cx.arc(x, y, 30, 0, 6.2832); cx.fill();
+    cx.strokeStyle = sky.ink; cx.globalAlpha = .34 * al; cx.lineWidth = .8;
+    cx.beginPath(); cx.moveTo(x - 9, y); cx.lineTo(x + 9, y); cx.moveTo(x, y - 14); cx.lineTo(x, y + 14); cx.stroke();
+    cx.fillStyle = '#FFFFFF'; cx.globalAlpha = al; cx.beginPath(); cx.arc(x, y, 3, 0, 6.2832); cx.fill();
+    cx.globalAlpha = .55 * al; cx.lineWidth = .9; cx.beginPath(); cx.arc(x, y, 3, 0, 6.2832); cx.stroke();
+  }
+  cx.globalAlpha = 1;
+}
 SH.mouse = mouse; SH.warp = warp;
 
 /* ================= dock ================= */
@@ -143,7 +268,13 @@ tickers.add(dt => {
 let dotDirty = true;
 SH.on('view', () => { dotDirty = true; });
 addEventListener('resize', () => { dotDirty = true; });
-dock.addEventListener('click', e => { const b = e.target.closest('[data-go]'); if (b) go(b.dataset.go); });
+/* a click on the module already open takes it back to its main tab, as coming to it from another module does */
+dock.addEventListener('click', e => {
+  const b = e.target.closest('[data-go]'); if (!b) return;
+  const n = b.dataset.go, m = n === state.view && modById(n), main = m && (tabsOf(m)[0] || {}).id;
+  if (main && modState[n] && modState[n].tab !== main) { setTab(n, main); return; }
+  go(n);
+});
 
 /* a module busy with something the user started shows it on its dock icon while the user is elsewhere: a thin ring
    around the icon (filled to the progress, or a short arc in a slow orbit while it cannot be measured) and the status
@@ -312,6 +443,10 @@ function go(name, opts = {}) {
   if (name === 'settings') { openSettings(opts.section); return; }
   if (name === 'admin') { askAdmin(); return; }
   const m = modById(name); if (!m) return;
+  /* asked for from outside the sheet (a module or quick action in the tray panel or menu, a notification, a toast's
+     View): shown, not left under Settings or the palette. Quiet when the navigate sound follows */
+  const quiet = name !== state.view && !opts.silent;
+  if (state.setOpen) closeSettings(quiet); if (state.palOpen) closePal(quiet);
   if (name === state.view) { if (opts.tab) setTab(name, opts.tab); return; }
   /* before the boot has built the module views there is nothing to show yet (it used to throw half way, leaving state.view on a view that was never shown):
      remember the last request and take it when the boot is done */
@@ -385,6 +520,10 @@ const BUILTIN = [
   { t: SH.t('Change the sound volume'), go: 'settings', section: 'sound', ic: 'speaker' },
   { t: SH.t('Change the Home view'), go: 'settings', section: 'home', ic: 'layers' },
   { t: SH.t('Check for StellarHub updates'), go: 'settings', section: 'updates', ic: 'download' },
+  /* light mode (3.0.0): each shows only while it would change something */
+  { t: SH.t('Switch to light mode'), ic: 'sun', run: () => setColorMode('light'), when: () => S().colorMode !== 'light' },
+  { t: SH.t('Switch to dark mode'), ic: 'moon', run: () => setColorMode('dark'), when: () => S().colorMode !== 'dark' },
+  { t: SH.t('Match the light or dark setting of Windows'), ic: 'windows', run: () => setColorMode('system'), when: () => (S().colorMode || 'system') !== 'system' },
 ];
 /* g is the group id (compared below); its name is translated when shown */
 const GROUP = { Modules: SH.t('Modules'), Sections: SH.t('Sections'), Actions: SH.t('Actions') };
@@ -445,6 +584,8 @@ $('#palRes').addEventListener('pointermove', e => { const b = e.target.closest('
 /* the item's own sound follows (the view it opens, the settings sheet...): the click on it stays silent */
 function runItem(it) { if (!it) return; SH.sound.claim(); closePal(true); setTimeout(() => { if (it.run) it.run(); else go(it.go, { tab: it.tab, section: it.section }); }, 90 * motion()); }
 SH.openPalette = openPal;
+/* the palette's items and a dock icon's status line, for the dock peek (js/glassfx.js) */
+SH.paletteItems = paletteItems; SH.dockStatus = dockStatus;
 
 /* ================= settings ================= */
 const ACCENTS = [['#FF7A66', '#9ED6FF', SH.t('Coral and ice')], ['#9ED6FF', '#FF9E7A', SH.t('Ice and coral')], ['#F4C26B', '#8FD3E8', SH.t('Amber')], ['#7FE0B4', '#FFB08A', SH.t('Mint')], ['#FF8FB1', '#A6E3FF', SH.t('Pink')], ['#C9D4E8', '#FF7A66', SH.t('Silver')]];
@@ -460,6 +601,7 @@ const FLAGS = {
   fr: () => '<rect width="10" height="20" fill="#0055A4"/><rect x="10" width="10" height="20" fill="#fff"/><rect x="20" width="10" height="20" fill="#EF4135"/>',
   zh: () => `<rect width="30" height="20" fill="#EE1C25"/><path d="${STAR(5.5, 5.5, 3.2)}" fill="#FFDE00"/>${[[11, 2.2, .6], [13, 4.4, 1.2], [13, 7.4, .2], [11, 9.4, .9]].map(([x, y, r]) => `<path d="${STAR(x, y, 1.05, r)}" fill="#FFDE00"/>`).join('')}`,
   ja: () => '<rect width="30" height="20" fill="#fff"/><circle cx="15" cy="10" r="6" fill="#BC002D"/>',
+  ru: () => '<rect width="30" height="20" fill="#fff"/><rect y="6.67" width="30" height="6.67" fill="#0039A6"/><rect y="13.33" width="30" height="6.67" fill="#D52B1E"/>',
 };
 const flag = code => code === 'auto' ? `<span class="flag auto">${ic('globe')}</span>` : `<span class="flag"><svg viewBox="0 0 30 20" aria-hidden="true">${FLAGS[code]()}</svg></span>`;
 function langPicker() {
@@ -468,13 +610,16 @@ function langPicker() {
   const tiles = [['auto', SH.t('Automatic'), SH.t('Same as Windows: {lang}', { lang: sys[1] })], ...L.LANGS.map(([c, own, eng]) => [c, own, SH.t(eng)])];
   return `<div class="langs">${tiles.map(([c, a, b]) => `<button class="lang${c === cur ? ' on' : ''}" data-lang="${c}">${flag(c)}<span><b>${a}</b><small>${b}</small></span>${ic('check')}</button>`).join('')}</div>`;
 }
-const SECTIONS = [['look', SH.t('Appearance'), 'palette'], ['language', SH.t('Language'), 'globe'], ['background', SH.t('Background'), 'sparkle'], ['motion', SH.t('Animation'), 'play'], ['sound', SH.t('Sound'), 'speaker'], ['home', SH.t('Home'), 'home'], ['widget', SH.t('Widget'), 'monitor'], ['general', SH.t('General'), 'sliders'], ['tools', SH.t('Tools'), 'wrench'], ['data', SH.t('Data'), 'folder'], ['backups', SH.t('Backups and restore'), 'restore'], ['keys', SH.t('Shortcuts'), 'keyboard'], ['admin', SH.t('Administrator'), 'shield'], ['updates', SH.t('Updates'), 'download'], ['about', SH.t('About'), 'info']];
+const SECTIONS = [['look', SH.t('Appearance'), 'palette'], ['language', SH.t('Language'), 'globe'], ['background', SH.t('Background'), 'sparkle'], ['motion', SH.t('Animation'), 'play'], ['sound', SH.t('Sound'), 'speaker'], ['home', SH.t('Home'), 'home'], ['profiles', SH.t('Profiles'), 'gamepad'], ['widget', SH.t('Widget'), 'monitor'], ['general', SH.t('General'), 'sliders'], ['tools', SH.t('Tools'), 'wrench'], ['data', SH.t('Data'), 'folder'], ['backups', SH.t('Backups and restore'), 'restore'], ['privacy', SH.t('Privacy & Security'), 'privacy'], ['keys', SH.t('Shortcuts'), 'keyboard'], ['admin', SH.t('Administrator'), 'shield'], ['updates', SH.t('Updates'), 'download'], ['about', SH.t('About'), 'info']];
+/* sections drawn by a file of their own (SH.settingsSections, below) that are only listed once that file registers them:
+   Profiles (3.0.0, js/profiles.js). Without it Settings looks as in 2.x. */
+const OWN_FILE = new Set(['profiles']);
 const seg = (key, opts) => `<div class="seg" data-key="${key}"><span class="ind"></span>${opts.map(([v, l]) => `<button data-v="${v}"${String(S()[key]) === v ? ' class="on"' : ''}>${l}</button>`).join('')}</div>`;
 const tog = (key, label, sub) => `<div class="set inline"><div class="lbl"><div>${label}${sub ? `<span>${sub}</span>` : ''}</div></div><button class="toggle${S()[key] ? ' on' : ''}" data-key="${key}" aria-label="${label}"><i></i></button></div>`;
 /* slider: live value, saved on release */
 const rng = (key, label, sub, min, max, step, fmt) => `<div class="set"><div class="lbl"><div>${label}${sub ? `<span>${sub}</span>` : ''}</div><b class="rv" data-rv="${key}">${fmt(S()[key])}</b></div>
   <input type="range" class="rng" data-key="${key}" min="${min}" max="${max}" step="${step}" value="${S()[key]}" style="--p:${(S()[key] - min) / (max - min) * 100}%"></div>`;
-const RNG_FMT = { starCount: v => v == 0 ? SH.t('none') : SH.fmtInt(v), starSpeed: v => SH.fmt1(v) + '×', starBright: v => Math.round(v * 100) + '%', nebula: v => Math.round(v * 100) + '%', animSpeed: v => SH.fmt1(v) + '×', panelAlpha: v => Math.round(v * 100) + '%', soundVolume: v => Math.round(v * 100) + '%' };
+const RNG_FMT = { starCount: v => v == 0 ? SH.t('none') : SH.fmtInt(v), starSpeed: v => SH.fmt1(v) + '×', starBright: v => SH.fmtPct(v * 100), nebula: v => SH.fmtPct(v * 100), animSpeed: v => SH.fmt1(v) + '×', panelAlpha: v => SH.fmtPct(v * 100), soundVolume: v => SH.fmtPct(v * 100) };
 const TOOLS = [['devmgmt', SH.t('Device Manager'), 'drivers'], ['services', SH.t('Services'), 'sliders'], ['eventvwr', SH.t('Event Viewer'), 'list'], ['taskschd', SH.t('Task Scheduler'), 'calendar'],
   ['diskmgmt', SH.t('Disk Management'), 'ssd'], ['taskmgr', SH.t('Task Manager'), 'monitor'], ['resmon', SH.t('Resource Monitor'), 'monitor'], ['msinfo32', SH.t('System Information'), 'info'],
   ['msconfig', SH.t('System Configuration'), 'gear'], ['regedit', SH.t('Registry Editor'), 'code'], ['sysdm', SH.t('System Properties'), 'windows'], ['perf', SH.t('Visual effects'), 'sparkle'],
@@ -483,26 +628,43 @@ const TOOLS = [['devmgmt', SH.t('Device Manager'), 'drivers'], ['services', SH.t
 const INT_HINT = { max: SH.t('Everything moves: stars, camera flights and full transitions.'), normal: SH.t('Shorter animations and slower stars.'), min: SH.t('Brief transitions. The stars stand still.') };
 /* sections that live in their own file register here: SH.settingsSections[id] = { html(), mount(el) } */
 SH.settingsSections = SH.settingsSections || {};
+/* rows that live in another file, inside a built-in section: SH.settingsRows.add('general', { html(), mount(el) }). Each
+   section has one marked place for them (3.0.0: WP4's Weekly report switch in General, WP2's Health history in Data).
+   SH.settingsKit has the helpers the built-in rows use (tog, seg, rng): a toggle or segmented control with a data-key is
+   saved and applied like any other setting (applySetting). */
+const EXT_ROWS = {};
+SH.settingsRows = { add(sec, row) { (EXT_ROWS[sec] ||= []).push(row); } };
+const extRows = id => (EXT_ROWS[id] || []).map(r => { try { return r.html() || ''; } catch (e) { console.error(e); return ''; } }).join('');
 function sectionHTML(id) {
   if (SH.settingsSections[id]) return SH.settingsSections[id].html();
   const st = S(), t = SH.t;
   switch (id) {
-    case 'look': return `<h3>${t('Appearance')}</h3><p>${t('How StellarHub looks.')}</p>
-      <div class="set"><div class="lbl">${t('Theme')}</div>${seg('theme', [['deep', t('Deep space')], ['dusk', t('Dusk')], ['eclipse', t('Eclipse')]])}</div>
-      <div class="set"><div class="lbl">${t('Colors')}</div><div class="sw-row" id="swatches">${ACCENTS.map(([a, b, n]) => `<button class="swatch${st.accent === a && st.accent2 === b ? ' on' : ''}" style="--s:${a};--s2:${b}" data-a="${a}" data-b="${b}" aria-label="${n}" title="${n}"></button>`).join('')}
+    /* light mode (3.0.0): the first row is the mode; the note under Colors shows in light mode only (.lm-only, base.css),
+       so it follows a Windows switch with the sheet open. Theme: one choice for both modes; each button carries the dark
+       and the light name (SH.themeName) and shows the one of the mode in use, and one quiet line names the other three. */
+    case 'look': { const tn = (id, m) => SH.themeName(id, m), both = id => `<i class="thsw" data-th="${id}"></i><span class="dm-only">${tn(id, 'dark')}</span><span class="lm-only">${tn(id, 'light')}</span>`;
+      return `<h3>${t('Appearance')}</h3><p>${t('How StellarHub looks.')}</p>
+      <div class="set"><div class="lbl"><div>${t('Mode')}<span>${t('Match Windows follows the light or dark setting in Windows, and changes with it.')}</span></div></div>${seg('colorMode', [['system', t('Match Windows')], ['light', t('Light')], ['dark', t('Dark')]])}</div>
+      <div class="set"><div class="lbl"><div>${t('Theme')}<span class="dm-only">${t('Each theme has a light and a dark version. In light mode they are {a}, {b} and {c}.', { a: tn('deep', 'light'), b: tn('dusk', 'light'), c: tn('eclipse', 'light') })}</span><span class="lm-only">${t('Each theme has a light and a dark version. In dark mode they are {a}, {b} and {c}.', { a: tn('deep', 'dark'), b: tn('dusk', 'dark'), c: tn('eclipse', 'dark') })}</span></div></div>${seg('theme', SH.THEMES.map(id => [id, both(id)]))}</div>
+      <div class="set"><div class="lbl"><div>${t('Colors')}<span class="lm-only">${t('In light mode, colors are drawn a little deeper so text stays easy to read.')}</span></div></div><div class="sw-row" id="swatches">${ACCENTS.map(([a, b, n]) => `<button class="swatch${st.accent === a && st.accent2 === b ? ' on' : ''}" style="--s:${a};--s2:${b}" data-a="${a}" data-b="${b}" aria-label="${n}" title="${n}"></button>`).join('')}
         <button class="swatch custom${ACCENTS.some(([a, b]) => st.accent === a && st.accent2 === b) ? '' : ' on'}" id="swCustom" style="--s:${st.accent};--s2:${st.accent2}" aria-label="${t('Custom colors')}" title="${t('Custom colors')}"><span>${ic('plus')}</span></button></div>
         <div class="cpick-row" id="cpickRow"${ACCENTS.some(([a, b]) => st.accent === a && st.accent2 === b) ? ' hidden' : ''}><span>${t('Primary')}</span><input type="color" data-color="accent" value="${st.accent}" aria-label="${t('Primary color')}"><span>${t('Secondary')}</span><input type="color" data-color="accent2" value="${st.accent2}" aria-label="${t('Secondary color')}"></div></div>
       <div class="set"><div class="lbl"><div>${t('Interface size')}<span>${t('Automatic picks the one that best fits your screen ({pct}%).', { pct: Math.round(autoZoom * 100) })}</span><span class="zn" id="zoomNote">${zoomNote()}</span></div><button class="btn sm sec" data-act="autozoom">${ic('sparkle')}${t('Automatic')}</button></div>${seg('zoom', ZOOMS)}</div>
       <div class="set"><div class="lbl">${t('Density')}</div>${seg('density', [['comfortable', t('Comfortable')], ['compact', t('Compact')]])}</div>
       <div class="set"><div class="lbl">${t('Corners')}</div>${seg('corners', [['soft', t('Very round')], ['mid', t('Round')], ['sharp', t('Square')]])}</div>
-      ${rng('panelAlpha', t('Solid panels'), t('Raise it so the stars show less behind the panels.'), 1, 2, .05, RNG_FMT.panelAlpha)}`;
+      ${rng('panelAlpha', t('Solid panels'), t('Raise it so the stars show less behind the panels.'), 1, 2, .05, RNG_FMT.panelAlpha)}`; }
+    /* light mode (3.0.0): Stardust reads "Constellations", the star rows are hidden and one note line says why (.lm-only
+       and .dm-only, base.css: they follow the mode as it changes) */
     case 'background': return `<h3>${t('Background')}</h3><p>${t('The space behind everything.')}</p>
-      ${tog('stars', t('Stardust'), t('The animated background.'))}
+      <p class="set-note lm-only">${t('Light mode uses a calm daylight sky. The moving stars come back in dark mode.')}</p>
+      <div class="set inline"><div class="lbl"><div><i class="alt dm-only">${t('Stardust')}</i><i class="alt lm-only">${t('Constellations')}</i><span class="dm-only">${t('The animated background.')}</span><span class="lm-only">${t('Star figures and chart lines drawn behind the panels.')}</span></div></div><button class="toggle${st.stars ? ' on' : ''}" data-key="stars" aria-label="${t('Stardust')}"><i></i></button></div>
+      <div class="dm-only">
       ${rng('starCount', t('Number of stars'), '', 0, 900, 10, RNG_FMT.starCount)}
       ${rng('starSpeed', t('Drift speed'), t('How fast they move.'), 0, 4, .1, RNG_FMT.starSpeed)}
       ${rng('starBright', t('Brightness'), '', .2, 2, .05, RNG_FMT.starBright)}
       ${tog('twinkle', t('Twinkle'), t('The stars twinkle softly.'))}
       ${tog('shooting', t('Shooting stars'), t('Every now and then one goes by.'))}
+      </div>
       ${rng('nebula', t('Nebula'), t('The colored glow in the corners.'), 0, 2, .05, RNG_FMT.nebula)}`;
     case 'motion': return `<h3>${t('Animation')}</h3><p>${t('How much the interface moves.')}</p>
       <div class="set"><div class="lbl">${t('Intensity')}</div>${seg('intensity', [['max', t('Maximum')], ['normal', t('Normal')], ['min', t('Minimum')]])}<div class="hint" id="intHint">${INT_HINT[st.intensity]}</div></div>
@@ -510,6 +672,7 @@ function sectionHTML(id) {
       ${tog('camera', t('Camera flights'), t('The zoom that flies through the scene when you switch modules.'))}
       ${tog('parallax', t('Mouse depth'), t('The layers shift slightly as you move the mouse.'))}
       ${tog('countUp', t('Counting numbers'), t('Figures count up to their value when they appear.'))}
+      ${tog('liquidGlass', t('Liquid glass'), t('Buttons and tiles give a little under your finger or mouse. Hold a dock icon or a Home tile for a quick look, or drag a tile to stretch its glass.')) /* js/glassfx.js */}
       <div class="set"><div class="lbl"><div>${t('Lighter effects')}<span>${t('Simpler effects and a calmer starfield, so it stays smooth and uses less of the graphics chip. On battery, live data is also slower. Automatic turns it on when the PC runs on battery or has only integrated graphics.')}</span></div></div>${seg('lightMode', [['auto', t('Automatic')], ['always', t('Always')], ['never', t('Never')]])}</div>`;
     case 'sound': return `<h3>${t('Sound')}</h3><p>${t('Short, quiet sounds that confirm what you do.')}</p>
       ${tog('sounds', t('Sounds'), t('Turn every sound on or off.'))}
@@ -544,13 +707,15 @@ function sectionHTML(id) {
       ${tog('registryCleaner', t('Registry cleaner'), t("Microsoft doesn't usually recommend registry cleaners: Windows doesn't need one to stay fast. You can turn it on if you'd like to use it; everything it changes is backed up and can be undone."))}
       ${tog('confirmDanger', t('Confirm anything that cannot be undone'), t('Everything else always has an undo button.'))}
       <div class="set"><div class="lbl"><div>${t('Live data refresh rate')}<span>${t('Faster is smoother; slower uses less power.')}</span></div></div>${seg('teleRate', [['500', t('Fast')], ['1000', t('Normal')], ['2000', t('Saver')]])}</div>
-      ${tog('measurePing', t('Measure the connection latency'), t('Every 2 seconds while StellarHub is open, it opens a connection to 1.1.1.1 (Cloudflare) and times it. Nothing is sent. Turn it off and latency shows as —.'))}`;
+      ${tog('measurePing', t('Measure the connection latency'), t('Every 2 seconds while StellarHub is open, it opens a connection to 1.1.1.1 (Cloudflare) and times it. Nothing is sent. Turn it off and latency shows as —.'))}
+      ${extRows('general') /* WP4: the Weekly report switch (weeklyReport) */}`;
     case 'tools': return `<h3>${t('Windows tools')}</h3><p>${t('The system tools that are usually hidden away, one click away.')}</p>
       <div class="tools">${TOOLS.map(([k, n, i]) => `<button class="tool" data-tool="${k}"><span class="ti">${ic(i)}</span>${n}</button>`).join('')}</div>`;
     case 'data': return `<h3>${t('Data')}</h3><p>${t('Your settings and the data StellarHub keeps on this PC.')}</p>
       <div class="set inline"><div class="lbl"><div>${t('Export settings')}<span>${t('A .json file to take them to another PC.')}</span></div></div><button class="btn sec" data-act="export">${ic('upload')}${t('Export')}</button></div>
-      <div class="set inline"><div class="lbl"><div>${t('Import settings')}<span>${t('From a file you exported before.')}</span></div></div><button class="btn sec" data-act="import">${ic('download')}${t('Import')}</button></div>
+      <div class="set inline"><div class="lbl"><div>${t('Import settings')}<span>${t('From a file you exported before. What you marked as safe and the switches that belong to this PC (open when Windows starts, always open as administrator) stay as they are.')}</span></div></div><button class="btn sec" data-act="import">${ic('download')}${t('Import')}</button></div>
       <div class="set inline"><div class="lbl"><div>${t('Data folder')}<span>${t('Settings, logs and quarantine.')}</span></div></div><button class="btn sec" data-act="datadir">${ic('folder')}${t('Open')}</button></div>
+      ${extRows('data') /* WP2: Health history (healthHistory switch and Clear) */}
       <div class="set inline"><div class="lbl"><div>${t('Reset settings')}<span>${t('Puts the settings back the way they came. Your scheduled tasks, history and kits are kept. You can undo it.')}</span></div></div><button class="btn danger" data-act="reset">${t('Reset')}</button></div>`;
     case 'keys': return `<h3>${t('Shortcuts')}</h3><p>${t('To get around without the mouse.')}</p>
       <div class="keys">${[['Ctrl K', t('Search for a tool or action')], ['Ctrl ,', t('Open settings')], [t('Ctrl 1 to 9'), t('Go to a module')], ['Alt ← / Alt →', t('Back and forward')], [t('Mouse side buttons'), t('Back and forward')], ['Esc', t('Close or go back Home')], [t('Double-click the top bar'), t('Maximize or restore')]].map(([k, d]) => `<div><kbd>${k}</kbd><span>${d}</span></div>`).join('')}</div>`;
@@ -566,7 +731,7 @@ function sectionHTML(id) {
       <div class="upd-state" id="updState"></div>
       ${tog('autoUpdate', t('Check for updates automatically'), t('When the app opens and every few hours. Big versions (like 2.0.0) are announced with a window, and small fixes (like 1.2.3) wait here.'))}
       ${tog('autoUpdateFeatures', t('Install new features automatically'), t('Versions with new features (like 1.2.0) download in the background and install the next time you open StellarHub. Turn it off to choose each time.'))}`;
-    case 'about': return `<div class="about-h"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" style="fill:var(--accent)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-24 12 12)" style="stroke:var(--accent2)" stroke-width="1.4"/><circle cx="20.2" cy="8.3" r="1.5" style="fill:var(--accent2)"/></svg>
+    case 'about': return `<div class="about-h"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="3.2" style="fill:var(--brand)"/><ellipse cx="12" cy="12" rx="10" ry="4" transform="rotate(-24 12 12)" style="stroke:var(--brand2)" stroke-width="1.4"/><circle cx="20.2" cy="8.3" r="1.5" style="fill:var(--brand2)"/></svg>
         <div><h3>StellarHub</h3><p>${t('Version {v}. The control center for your PC.', { v: state.version + (state.portable ? ' ' + t('(portable)') : '') })}</p></div></div>
       <div class="set inline"><div class="lbl"><div>${t('Created by')}<span>${t('Esteban Arosemena and Claude')}</span></div></div></div>
       <div class="set inline"><div class="lbl"><div>${t('Source code')}<span>${t('Free software under the GNU GPLv3 license.')} github.com/estebanarosemena/StellarHub</span></div></div><button class="btn sec" data-act="github">${ic('external')}${t('Open in GitHub')}</button></div>
@@ -583,20 +748,31 @@ function variantCards() {
   if (!vs.length) return `<div class="muted">${SH.t('No views installed yet.')}</div>`;
   return vs.map(v => `<button class="vcard${S().homeVariant === v.id ? ' on' : ''}" data-variant="${v.id}"><b>${esc(v.name)}</b><span>${esc(v.desc || '')}</span></button>`).join('');
 }
+SH.settingsKit = { tog, seg, rng };
 SH.on('variant:registered', () => { const c = $('#vcards'); if (c) c.innerHTML = variantCards(); });
 let secOn = 'look'; const secInd = new Spring(0, 380, 30);
 const sheet = $('#sheet');
-sheet.innerHTML = `<nav><h2>${SH.t('Settings')}</h2><span class="ind" id="secInd"></span>${SECTIONS.map(([id, n, i]) => `<button data-sec="${id}" title="${n}"${id === secOn ? ' class="on"' : ''}>${ic(i)}<span>${n}</span></button>`).join('')}<div class="ver">StellarHub ${state.version}</div></nav>
+sheet.innerHTML = `<nav><h2>${SH.t('Settings')}</h2><span class="ind" id="secInd"></span>${SECTIONS.map(([id, n, i]) => `<button data-sec="${id}" title="${n}"${id === secOn ? ' class="on"' : ''}${OWN_FILE.has(id) ? ' hidden' : ''}>${OWN_FILE.has(id) ? '' : ic(i)}<span>${n}</span></button>`).join('')}<div class="ver">StellarHub ${state.version}</div></nav>
   <div class="body" id="setBody"></div><button class="iconbtn x" data-close aria-label="${SH.t('Close')}">${ic('x')}</button>`;
+/* a section of OWN_FILE shows in the list once its file registered it (its icon is drawn then: it may come from that file) */
+function syncSections() {
+  for (const [id, , i] of SECTIONS) {
+    if (!OWN_FILE.has(id)) continue;
+    const b = $(`nav [data-sec="${id}"]`, sheet), on = !!SH.settingsSections[id]; if (!b) continue;
+    b.hidden = !on; if (on && !b.querySelector('svg')) b.insertAdjacentHTML('afterbegin', ic(i));
+  }
+}
 function showSection(id, first) {
+  if (OWN_FILE.has(id) && !SH.settingsSections[id]) id = 'look';
   secOn = id; $$('nav [data-sec]', sheet).forEach(b => b.classList.toggle('on', b.dataset.sec === id));
-  const b = $(`nav [data-sec="${id}"]`, sheet); b.scrollIntoView({ block: 'nearest' }); secInd.t = b.offsetTop; if (first) secInd.set(secInd.t);
+  const b = $(`nav [data-sec="${id}"]`, sheet); b.scrollIntoView({ block: 'nearest' }); secInd.t = b.offsetTop; if (first) secInd.set(secInd.t); $('#secInd').style.height = b.offsetHeight + 'px';
   const body = $('#setBody'); body.innerHTML = `<div class="sec">${sectionHTML(id)}</div>`;
   $$('.sec > *', body).forEach((el, i) => anim(el, [{ opacity: 0, transform: 'translate3d(14px,0,0)' }, { opacity: 1, transform: 'translate3d(0,0,0)' }], { d: 380, delay: 30 + i * 35, e: EASE.spring }));
   requestAnimationFrame(() => $$('.seg', body).forEach(s => placeSeg(s, true)));
   if (id === 'about') renderLangs();
   if (id === 'updates' && SH.selfUpdate) SH.selfUpdate.paintSettings($('#updState', body));
   const ext = SH.settingsSections[id]; if (ext && ext.mount) ext.mount($('.sec', body));
+  for (const r of EXT_ROWS[id] || []) if (r.mount) { try { r.mount($('.sec', body)); } catch (e) { console.error(e); } }
 }
 tickers.add(dt => { if (!state.setOpen) return; secInd.step(dt); $('#secInd').style.transform = `translateY(${secInd.v.toFixed(2)}px)`; });
 sheet.addEventListener('click', e => {
@@ -640,12 +816,22 @@ async function runAct(a) {
   else if (a === 'export') { const p = await SH.call('export_settings'); if (p) toast(SH.t('Settings exported.')); }
   else if (a === 'import') {
     const d = await SH.call('import_settings'); if (d === false) toast(SH.t('That file has no valid settings.'));
-    else if (d) { Object.assign(state.settings, d); applyAll(); showSection(secOn); toast(SH.t('Settings imported.')); }
+    else if (d) {
+      /* checked like a saved file (an edited one could hold anything: the engine keeps it as it is until the next
+         start), and a language it brings reloads the interface in it, as the Language section does */
+      const s = SH.sanitizeSettings(d); Object.assign(state.settings, s); applyAll(); showSection(secOn); toast(SH.t('Settings imported.'));
+      const L = SH.i18n; if (L && s.language && s.language !== L.pref) { L.remember(s.language);
+        if (L.resolve(s.language) !== L.lang) { try { sessionStorage.setItem('sh.reopenSettings', 'data'); } catch {} setTimeout(() => location.reload(), 1200); } }
+    }
   } else if (a === 'reset') {
     const old = { ...state.settings }; await SH.call('reset_settings'); try { localStorage.removeItem('sh.settings'); } catch {}
     /* the engine keeps the user's data (and turns off the startup entry and the always-admin task itself): same here */
     const kept = {}; RESET_KEEP.forEach(k => { if (old[k] !== undefined) kept[k] = old[k]; });
-    Object.keys(state.settings).forEach(k => delete state.settings[k]); Object.assign(state.settings, SH.DEFAULTS, kept); SH.call('settings_set', { registryCleaner: !!state.settings.registryCleaner }); applyAll(); showSection(secOn);
+    Object.keys(state.settings).forEach(k => delete state.settings[k]); Object.assign(state.settings, SH.DEFAULTS, kept);
+    /* the weekly report's switch is gone from the file now: the engine reads it as at first (off for someone who had turned off
+       Scheduled Tasks' weekly notification, kept with autopilotNotify), so the interface does the same (core.js loadSettings) */
+    if (kept.autopilotNotify && typeof kept.autopilotNotify === 'object' && kept.autopilotNotify.weekly === false) state.settings.weeklyReport = false;
+    SH.call('settings_set', { registryCleaner: !!state.settings.registryCleaner }); applyAll(); showSection(secOn);
     toast(SH.t('Settings reset. Your routines, history and kits were kept.'), { action: { label: SH.t('Undo'), sound: 'undo', run: async () => {
       await SH.call('settings_set', old); Object.assign(state.settings, old); applyAll(); showSection(secOn);
       if (old.startWithWindows) SH.call('set_autostart', true).then(r => { if (r === false) toast(SH.t('Windows did not allow changing automatic startup.')); });
@@ -680,12 +866,18 @@ async function setLanguage(code, btn) {
   try { sessionStorage.setItem('sh.reopenSettings', 'language'); } catch {}
   anim(document.body, [{ opacity: 1 }, { opacity: 0 }], { d: 220 }).finished.then(() => location.reload(), () => location.reload());
 }
+/* the palette's three color mode actions: saved like the Appearance row (which follows, if the sheet is open) */
+function setColorMode(v) {
+  applySetting('colorMode', v);
+  const s = $('.seg[data-key="colorMode"]', sheet); if (s) { $$('button', s).forEach(x => x.classList.toggle('on', x.dataset.v === v)); placeSeg(s); }
+}
 function applySetting(key, val) {
   if (key === 'zoom' || key === 'theme' || key === 'density' || key === 'language' || key === 'intensity') { SH.setSetting(key, val); }
   else SH.setSetting(key, val);
   if (key === 'intensity') { applyLook(); const h = $('#intHint'); if (h) { h.textContent = INT_HINT[val]; anim(h, [{ opacity: 0, transform: 'translate3d(0,4px,0)' }, { opacity: 1, transform: 'none' }], { d: 260 }); } }
   if (['theme', 'density', 'corners', 'twinkle', 'shooting', 'quickActions', 'countUp'].includes(key)) applyLook();
   if (key === 'zoom') applyZoom();
+  if (key === 'colorMode') SH.applyMode();
   if (key === 'startWithWindows') SH.call('set_autostart', !!val).then(r => { if (r === false) toast(SH.t('Windows did not allow changing automatic startup.')); });
   if (key === 'teleRate' && SH.tele.setRate) SH.tele.setRate(+val);
   if (key === 'registryCleaner' && val) toast(SH.t('The Registry tab is now in Super Optimizer. Every fix is backed up; you can restore it from Settings > Backups and restore.'));
@@ -699,7 +891,7 @@ function alwaysAdminOn() {
   else SH.call('set_always_admin', true).then(r => { if (r === false) toast(SH.t('Could not set up starting as administrator.')); });
 }
 /* what Reset settings keeps: the user's data, not preferences (engine side: app.py reset_settings, same list) */
-const RESET_KEEP = ['autopilotRoutines', 'autopilotLog', 'autopilotSchema', 'autopilotNotify', 'activity', 'pending', 'hangarKits', 'updIgnored', 'updSchedule', 'cleanExclusions', 'testerKbMissing', 'cpsBest', 'uiPort', 'language'];
+const RESET_KEEP = ['autopilotRoutines', 'autopilotLog', 'autopilotSchema', 'autopilotNotify', 'activity', 'pending', 'hangarKits', 'updIgnored', 'updSchedule', 'cleanExclusions', 'testerKbMissing', 'cpsBest', 'uiPort', 'language', 'trustedAutostart', 'profiles'];
 /* Interface size: the rules are in js/zoom.js (SH.zoomRule, tested in tests/test_zoom.py). Automatic never leaves the
    layouts less room than they are designed for when a smaller zoom can give it to them (a handheld's 1080p screen at
    150 % gets 90 %), and grows only where there is room to spare. Measured on the window itself (not the screen), so it
@@ -756,14 +948,16 @@ function applyLook() {
   ROOT.style.setProperty('--f', SH.FACT[SH.effInt()] / (st.animSpeed || 1)); ROOT.style.setProperty('--accent', st.accent); ROOT.style.setProperty('--accent2', st.accent2);
   ROOT.style.setProperty('--pa', st.panelAlpha); ROOT.style.setProperty('--neb', st.nebula); ROOT.dataset.neb = st.nebula > 1 ? 'hi' : 'lo';
   if (stars.length !== st.starCount) makeStars(st.starCount);
+  SH.applyMode({ quiet: true });  /* light or dark, the toned accents and --brand (core.js), before 'look' */
   SH.emit('look');
 }
 function applyAll() { applyLook(); applyZoom(); syncAllTabs(); SH.power && SH.power.set(SH.power.forced); }
 SH.on('power', () => applyLook());
+SH.on('profile', () => applyLook());  /* the Gaming profile's Calm StellarHub: state.fxPaused makes effInt() 'min' */
 function openSettings(section) {
   if (state.palOpen) closePal(true);
   if (!state.setOpen) SH.sound('panel_open');
-  state.setOpen = true; const o = $('#setO'); o.classList.add('on');
+  state.setOpen = true; const o = $('#setO'); o.classList.add('on'); syncSections();
   anim($('.scrim', o), [{ opacity: 0 }, { opacity: 1 }], { d: 240 });
   anim(sheet, [{ opacity: 0, transform: 'translate3d(48px,0,0) scale(.97)', filter: 'blur(8px)' }, { opacity: 1, transform: 'translate3d(0,0,0) scale(1)', filter: 'blur(0px)' }], { d: 460, e: EASE.spring });
   requestAnimationFrame(() => showSection(section || secOn, true));
@@ -784,10 +978,11 @@ $$('.overlay').forEach(o => o.addEventListener('click', e => { if (e.target.clos
    so it cannot sit over the buttons of whatever you open. Started by the app, it shows once per session. */
 const note = $('#adminNote'); let noteShown = false, lastHint = 0, noteTimer = 0;
 const armNote = ms => { clearTimeout(noteTimer); noteTimer = setTimeout(hideNote, ms * (S().intensity === 'min' ? 1.4 : 1)); };
-function showNote(reason, auto) {
+function showNote(auto) {
   if (state.admin || noteShown) return; noteShown = true; lastHint = Date.now();
   armNote(auto ? 6000 : 10000);
-  $('#noteReason').textContent = SH.t(reason || 'to install drivers, clean system files and repair Windows. Without it, StellarHub runs in limited mode.');
+  /* one sentence with its bold start, so each language places its own punctuation (Russian needs a comma before «чтобы») */
+  $('#noteText').innerHTML = SH.t('<b>Turn on administrator mode</b> to install drivers, clean system files and repair Windows. Without it, StellarHub runs in limited mode.');
   note.classList.add('on');
   anim(note, [{ opacity: 0, transform: 'translate3d(0,-8px,0) scale(.94)', filter: 'blur(6px)' }, { opacity: 1, transform: 'translate3d(0,0,0) scale(1)', filter: 'blur(0px)' }], { d: 420, e: EASE.spring });
 }
@@ -803,7 +998,8 @@ function hideNote() {
    o.always (the prompt's "Always open as administrator" box, or that switch in Settings > Administrator) turns the
    setting on. adminAsked: the administrator copy plays admin_granted when it opens (js/sounds.js). ticket: where the
    user is and what they asked for (SH.resume.ticket). Answers true (this copy closes), false (Windows said no: nothing
-   changed, the setting is put back as it was), 'busy' (a task still runs: nothing was asked) or undefined (sample). */
+   changed, the setting is put back as it was), 'busy' (a task still runs: nothing was asked), 'isolated' (a test copy:
+   never asks, never reopens) or undefined (sample). */
 SH.relaunchAdmin = async (ticket, o = {}) => {
   const was = !!state.settings.alwaysAdmin, ch = { adminAsked: Date.now() };
   if (o.always) ch.alwaysAdmin = true;
@@ -821,6 +1017,7 @@ async function askAdmin(direct, always = false) {
   if (r === true) toast(SH.t('Opening StellarHub as administrator…'));
   else if (r === false) toast(SH.t("Windows didn't give permission. You're still in normal mode."), { kind: 'warning' });
   else if (r === 'busy') toast(SH.t('Something you started is still running. Open as administrator when it finishes.'), { kind: 'warning' });
+  else if (r === 'isolated') toast(SH.t("A test copy of StellarHub doesn't open as administrator."), { kind: 'warning' });
   else { state.settings.adminAsked = 0; setAdmin(true); SH.sound('admin_granted'); toast(SH.t('Administrator mode (simulated outside the app).')); }
 }
 /* the pill carries an icon, not a dot: a shield with a check for administrator mode, a plain shield outline for normal mode */
@@ -970,7 +1167,7 @@ async function renderLangs() {
   const d = await SH.call('project_stats') || { JavaScript: 520000, CSS: 140000, Python: 60000, HTML: 14000 };
   const tot = Object.values(d).reduce((a, b) => a + b, 0) || 1; const rows = Object.entries(d).sort((a, b) => b[1] - a[1]);
   el.innerHTML = `<div class="lbar">${rows.map(([k, v]) => `<span style="flex:${v};background:${COL[k] || 'var(--mute)'}"></span>`).join('')}</div>
-    <div class="llist">${rows.map(([k, v]) => `<span><i style="background:${COL[k] || 'var(--mute)'}"></i>${k} <b>${SH.fmt1(v / tot * 100)} %</b></span>`).join('')}</div>`;
+    <div class="llist">${rows.map(([k, v]) => `<span><i style="background:${COL[k] || 'var(--mute)'}"></i>${k} <b>${SH.fmtPct(v / tot * 100, 1)}</b></span>`).join('')}</div>`;
   $$('.lbar span', el).forEach((s, i) => anim(s, [{ transform: 'scaleX(0)' }, { transform: 'scaleX(1)' }], { d: 700, delay: i * 90, e: EASE.out }));
 }
 SH.toast = toast;
@@ -1068,7 +1265,7 @@ SH.boot = async () => {
   anim(dock, [{ opacity: 0, transform: 'translateX(-50%) translate3d(0,30px,0) scale(.9)' }, { opacity: 1, transform: 'translateX(-50%) translate3d(0,0,0) scale(1)' }], { d: 800, delay: 900, e: EASE.spring });
   /* once per session: reloading for a language change does not bring it back */
   let seen = false; try { seen = !!sessionStorage.getItem('sh.noteAuto'); } catch {}
-  if (!state.admin && S().adminHints && !seen) setTimeout(() => { try { sessionStorage.setItem('sh.noteAuto', '1'); } catch {} if (!state.setOpen && !state.palOpen) showNote(undefined, true); }, 4200);
+  if (!state.admin && S().adminHints && !seen) setTimeout(() => { try { sessionStorage.setItem('sh.noteAuto', '1'); } catch {} if (!state.setOpen && !state.palOpen) showNote(true); }, 4200);
   SH.emit('boot');
   /* startup time goes to the log; ui_ready reveals the window and answers whether it is on screen ('shown': the start sound) */
   SH.booted = true; requestAnimationFrame(() => SH.call('ui_ready').then(v => SH.emit('shown', { shown: v !== false })));

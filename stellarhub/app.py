@@ -27,10 +27,14 @@ from .startup import refresh_ui_cache  # noqa: F401
 from .winmgr import panel_geometry as _panel_geometry, style_titlebar  # noqa: F401
 
 
-def _drop_test_profile(wait=3.0):
+def _drop_test_profile(wait=3.0, retry_for=6.0):
     """An isolated test copy (STELLARHUB_ISOLATED=1) gets a WebView2 profile of its own in %TEMP%
     (stellarhub_isolated_<pid>, config.WEB_DIR); it is removed when that copy quits, once its WebView2 processes are
-    gone, so test runs do not pile them up in the temp folder (hundreds were left, slowing every cleanup scan)."""
+    gone, so test runs do not pile them up in the temp folder (hundreds were left, slowing every cleanup scan).
+    WebView2's helpers are only found while its browser process lives (they are its children, not this process's),
+    and on a busy PC some still held a file or two when the folder was removed: 6 runs in 14 left a skeleton of
+    folders behind. The removal is retried (bounded) until the folder is gone; main() then ends the process with
+    _leave() (see there)."""
     import shutil
     try:
         import psutil
@@ -39,7 +43,12 @@ def _drop_test_profile(wait=3.0):
     except Exception:
         pass
     if os.path.basename(WEB_DIR).startswith("stellarhub_isolated_"):  # never anything but that folder
-        shutil.rmtree(WEB_DIR, ignore_errors=True)
+        end = time.monotonic() + retry_for
+        while True:
+            shutil.rmtree(WEB_DIR, ignore_errors=True)
+            if not os.path.exists(WEB_DIR) or time.monotonic() > end:
+                break
+            time.sleep(0.2)
 
 
 def _leave():
@@ -86,10 +95,11 @@ def main():
     _phase("chrome imported")
 
     (win_w, win_h), win_min = winmgr.main_window_sizes()
+    api._light = winmgr._light[0] = winmgr.mode_light()  # light mode (3.0.0): the windows open in it, nothing flashes
     window = webview.create_window(
         title, url=str(Path(config.UI_DIR) / "index.html"), js_api=api,
         width=win_w, height=win_h, min_size=win_min, frameless=True, easy_drag=False, shadow=True,
-        background_color=BG, text_select=False, hidden=launch.hidden,
+        background_color=config.bg(api._light), text_select=False, hidden=launch.hidden,
         x=-32000 if launch.splash else None, y=-32000 if launch.splash else None,
     )
     api._attach(window)
@@ -103,6 +113,7 @@ def main():
         api._js(f"window.SH && SH.emit('win', {{max: {'true' if maxed else 'false'}}})")
 
     api._chrome = Chrome(window, on_state)
+    api._chrome.light = api._light
     # with the start screen up, the window is placed and maximized when it is revealed (Api._reveal)
     window.events.shown += lambda: (None if api._reveal_pending else api._chrome.setup(start_max=True), winmgr.grant_media(window))
     window.events.closing += api._on_closing
@@ -137,6 +148,20 @@ def main():
     except Exception as e:
         print("autopilot:", e)
 
+    # 3.0.0: Health over time, Profiles and the Weekly report. How they reach the windows and the tray (attach), their
+    # checks on the Scheduled Tasks loop (not in an isolated test copy: its scheduler does not run), and a profile left
+    # on by a crash or a quit undone before the window shows.
+    try:
+        from .engine import autopilot, health, profiles, weekly
+        hooks = api._feature_hooks()
+        for m in (health, profiles, weekly):
+            m.attach(**hooks)
+            if not ISOLATED:
+                autopilot.on_tick(m.tick)
+        profiles.restore_left_over()
+    except Exception as e:
+        print("features:", e)
+
     # freeze detector: if the window or the page stops answering, every thread's stack goes to the log once
     winmgr.watch_ui(window, lambda: max([s.busy_for() for s in list(api._senders.values())] or [0]))
     window.events.loaded += lambda: _phase("page loaded")
@@ -145,6 +170,7 @@ def main():
     # last before the window: it needs .NET (pythonnet), which the prefetch thread is still loading. Here the work above
     # (tray, engine, telemetry, UI cache) overlaps with that load instead of queueing after it (~0.2 s off the start)
     startup.let_windows_shut_down(api)
+    startup.watch_system_theme(api)  # Match Windows (light mode): Windows switching light/dark reaches every window
     startup.set_browser_args()  # sounds may play without a click (the start sound)
     _phase("window created, starting webview")
     webview.start(gui="edgechromium", debug=launch.debug, http_server=True, http_port=startup.ui_port(),
@@ -161,6 +187,9 @@ def main():
             pass
     if ISOLATED:
         _drop_test_profile()
+        # ended without the DLLs' exit routines: with os._exit (ExitProcess) WebView2's own made its EBWebView folder
+        # again in the folder just removed, and 5 runs in 6 left an empty stellarhub_isolated_<pid>\EBWebView behind
+        _leave()
     # The window is gone and settings are saved as they change. Background scans still running in thread pools
     # (winget, PowerShell...) would keep the process alive until they finish, so end it now.
     try:

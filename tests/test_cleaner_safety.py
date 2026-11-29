@@ -225,5 +225,31 @@ class TempCleanerSafety(unittest.TestCase):
         self.assertEqual(next(r for r in rows if r["name"] == "busy")["status"], "in_use")
 
 
+class BracketsInFolderNames(unittest.TestCase):
+    """The category folders are glob patterns: a user name with "[...]" made a character class, so the category (the
+    temp folder too) found nothing, or another folder that happened to match. The known folders are escaped."""
+
+    def test_categories_find_their_folders(self):
+        root = tempfile.mkdtemp(prefix="sh_cleaner_br_")
+        self.addCleanup(shutil.rmtree, root, True)
+        prof = os.path.join(root, "Ana [PC]")
+        local = os.path.join(prof, "AppData", "Local")
+        temp = os.path.join(local, "Temp")
+        _touch(os.path.join(local, "CrashDumps", "app.exe.123.dmp"), 30)
+        _touch(os.path.join(temp, "old", "x.bin"), 30)
+        _touch(os.path.join(root, "Ana P", "AppData", "Local", "CrashDumps", "other.dmp"), 30)   # "[PC]" matches "P"
+        real = cleaner.paths.kf
+        folders = {"LocalAppData": local, "RoamingAppData": os.path.join(prof, "AppData", "Roaming")}
+        with mock.patch.object(cleaner.paths, "kf", lambda n: folders.get(n) or real(n)),                 mock.patch.object(cleaner.paths, "user_temp_dir", return_value=temp),                 mock.patch.object(cleaner.safety, "temp_root_problem", return_value=None):
+            cats = cleaner.categories()
+            dumps, _ = cleaner._expand(cats["dumps"])
+            temps, _ = cleaner._expand(cats["user_temp"])
+        # (the temp root is spelled out in long names: compare that way, so an 8.3 TEMP like CI's RUNNER~1 passes too)
+        long_ = lambda p: os.path.normcase(cleaner._norm(p) if hasattr(cleaner, "_norm") else os.path.realpath(p))
+        self.assertIn(long_(os.path.join(local, "CrashDumps")), [long_(d) for d in dumps])
+        self.assertFalse([d for d in dumps if "Ana P" in d])
+        self.assertEqual([long_(t) for t in temps], [long_(temp)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -133,7 +133,7 @@ const delta = (a, b) => (nil(a) || nil(b) || !b) ? null : (a - b) / b * 100;
 function deltaChip(d, quiet) {
   if (nil(d)) return '';
   if (Math.abs(d) < 3) return quiet ? '' : `<span class="chip bm-dc">${t('Same as before')}</span>`;
-  return `<span class="chip bm-dc ${d > 0 ? 'ok' : 'warn'}">${ic(d > 0 ? 'up' : 'down')}${fmtInt(Math.abs(d))}%</span>`;
+  return `<span class="chip bm-dc ${d > 0 ? 'ok' : 'warn'}">${ic(d > 0 ? 'up' : 'down')}${SH.fmtPct(Math.abs(d))}</span>`;
 }
 const skLine = (w, h = 10) => `<span class="sk" style="display:block;height:${h}px;width:${w}"></span>`;
 
@@ -619,7 +619,7 @@ async function runFull() {
   const sc = $('#bmScore', el); sc.textContent = '0%'; sc.dataset.v = 0; ringSet(0, false);
   const W8 = [.28, .08, .34, .30]; let rec = null;
   const stepEl = i => $(`.bm-st[data-i="${i}"]`, mid);
-  const setStep = (i, frac) => { const before = W8.slice(0, i).reduce((a, b) => a + b, 0); const p = before + W8[i] * clamp(frac, 0, 1); ringSet(p); SH.rollNumber(sc, fmtInt(p * 100) + '%', { percent: p * 100 }); benchProg(p, FULL_STEPS[i].n);
+  const setStep = (i, frac) => { const before = W8.slice(0, i).reduce((a, b) => a + b, 0); const p = before + W8[i] * clamp(frac, 0, 1); ringSet(p); SH.rollNumber(sc, SH.fmtPct(p * 100), { percent: p * 100 }); benchProg(p, FULL_STEPS[i].n);
     const u = $('.bm-sp u', stepEl(i)); if (u) u.style.transform = `scaleX(${clamp(frac, 0, 1)})`; };
   const live = (k, title, v, unit) => { $('#lvK', mid).textContent = k; if ($('#lvT', mid).textContent !== title) { $('#lvT', mid).textContent = title; sp.reset(); } if (!nil(v)) { $('#lvV', mid).textContent = fmtV(v); $('#lvU', mid).textContent = unit; sp.push(v); } };
   const res = {};
@@ -865,9 +865,12 @@ const DISK = {
     const sel = $('[data-drive]', el); sel.addEventListener('change', () => { DK.drive = sel.value; });
     (async () => {
       let L = null; if (REAL) { try { L = await SH.engine('benchmark', 'drives'); } catch (e) { console.error(e); } }
-      DK.drives = L || [{ letter: 'C:', label: 'Windows', free: 361e9, total: 953e9, system: true }, { letter: 'D:', label: 'Games', free: 412e9, total: 1000e9, system: false }];
+      /* the sample drives only outside the app: when the engine could not list them, the real app offered a made-up
+         "D: Games" (the test then failed on a drive that is not there); now the system drive, free space unknown */
+      DK.drives = Array.isArray(L) && L.length ? L : REAL ? [{ letter: 'C:', label: '', free: null, total: null, system: true }]
+        : [{ letter: 'C:', label: 'Windows', free: 361e9, total: 953e9, system: true }, { letter: 'D:', label: 'Games', free: 412e9, total: 1000e9, system: false }];
       DK.drive = DK.drive || (DK.drives[0] || {}).letter || 'C:';
-      sel.innerHTML = DK.drives.map(d => `<option value="${esc(d.letter)}"${d.letter === DK.drive ? ' selected' : ''}>${esc(d.label ? t('{drive} {label}, {free} free', { drive: d.letter, label: d.label, free: SH.fmtBytes(d.free) }) : t('{drive}, {free} free', { drive: d.letter, free: SH.fmtBytes(d.free) }))}</option>`).join('');
+      sel.innerHTML = DK.drives.map(d => `<option value="${esc(d.letter)}"${d.letter === DK.drive ? ' selected' : ''}>${esc(d.free == null ? d.letter : d.label ? t('{drive} {label}, {free} free', { drive: d.letter, label: d.label, free: SH.fmtBytes(d.free) }) : t('{drive}, {free} free', { drive: d.letter, free: SH.fmtBytes(d.free) }))}</option>`).join('');
       sel.dispatchEvent(new Event('change'));
     })();
   },
@@ -1017,7 +1020,7 @@ function stSummaryHTML(S) {
         : e.why === 'power' ? t('{part} hit its power limit: its clock dropped {n}%.', { part: e.part === 'gpu' ? t('The graphics card') : t('The processor'), n: fmtInt(e.drop) })
         : t('{part} lowered its clock by {n}% under load.', { part: e.part === 'gpu' ? t('The graphics card') : t('The processor'), n: fmtInt(e.drop) }))).join(' ') }
     : { tone: 'ok', txt: S.stopped ? t('No problems while it ran, but it was stopped early.') : t('Stable: no errors and no throttling.') };
-  const perf = (a, b) => nil(a) || nil(b) || !a ? DASH : `${b >= a ? '' : '−'}${fmtInt(Math.abs((b - a) / a * 100))}%`;
+  const perf = (a, b) => nil(a) || nil(b) || !a ? DASH : `${b >= a ? '' : '−'}${SH.fmtPct(Math.abs((b - a) / a * 100))}`;
   const rows = [
     [t('Duration'), `${fmtDur(S.elapsed)} / ${t('{n} min', { n: S.minutes })}`],
     S.target !== 'gpu' && [t('Processor temperature'), nil(S.cpuTempMax) ? `<small>${t('not reported')}</small> ${DASH}` : `${fmtInt(S.cpuTempMax)} °C`],
@@ -1135,9 +1138,16 @@ function renderHistory(el, ctx) {
   seg.addEventListener('click', e => { const b = e.target.closest('button'); if (!b || b.classList.contains('on')) return; $$('button', seg).forEach(x => x.classList.toggle('on', x === b)); SH.placeSeg(seg); HI.metric = b.dataset.v; chart.replay(); });
   $('[data-list]', el).addEventListener('click', async e => {
     const d = e.target.closest('[data-del]'); if (!d) return; const id = d.dataset.del; const r = (H.runs || []).find(x => x.id === id); if (!r) return;
+    /* one deletion per row: a second click while it fades out asked the engine again and played a second sound */
+    const row2 = d.closest('.bm-hrow'); if (!row2 || row2.dataset.going) return; row2.dataset.going = '1';
     SH.sound('delete');
-    const row2 = d.closest('.bm-hrow'); await anim(row2, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translate3d(16px,0,0)' }], { d: 220 }).finished.catch(() => {});
-    if (await deleteRun(id)) SH.toast(t('Result deleted.'), { action: { label: t('Undo'), sound: 'undo', run: async () => { const { id: _x, ...rest } = r; if (REAL) { try { const s = await SH.engine('benchmark', 'save_run', rest); H.runs.push(s); } catch (er) { console.error(er); } } else H.runs.push(r); H.runs.sort((a, b) => b.at - a.at); histChanged(); } } });
+    await anim(row2, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translate3d(16px,0,0)' }], { d: 220 }).finished.catch(() => {});
+    if (!(await deleteRun(id))) {
+      /* the engine could not delete it: the row comes back (it stayed invisible, with no word) and the user is told */
+      delete row2.dataset.going; anim(row2, [{ opacity: 0, transform: 'translate3d(16px,0,0)' }, { opacity: 1, transform: 'none' }], { d: 220 });
+      SH.toast(t('The result could not be deleted.'), { kind: 'error' }); return;
+    }
+    SH.toast(t('Result deleted.'), { action: { label: t('Undo'), sound: 'undo', run: async () => { const { id: _x, ...rest } = r; if (REAL) { try { const s = await SH.engine('benchmark', 'save_run', rest); H.runs.push(s); } catch (er) { console.error(er); SH.toast(t('The result could not be saved: {msg}', { msg: er.message }), { kind: 'error' }); return; } } else H.runs.push(r); H.runs.sort((a, b) => b.at - a.at); histChanged(); } } });
   });
   HI.chart = chart;
   onHistory(() => { hiPaint(); chart.draw(); });

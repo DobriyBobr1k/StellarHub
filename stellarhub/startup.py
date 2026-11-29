@@ -48,6 +48,10 @@ def run_command(argv):
         from .engine import selfupdate
         on = argv[argv.index("--update-task") + 1:][:1] == ["on"]
         selfupdate.ensure_task() if on else selfupdate.delete_task()
+    elif "--restore-profile" in argv:  # RunOnce at sign-in: a profile left on puts Windows back, no window (3.0.0)
+        log_to_file()
+        from .engine import profiles
+        profiles.restore_left_over(headless=True)
     else:
         return False
     return True
@@ -404,20 +408,115 @@ def prefetch():
 def let_windows_shut_down(api):
     """Closing the window normally hides it to the tray (_on_closing cancels the close). When Windows is signing out,
     restarting or shutting down, that cancel would block it ("StellarHub is preventing restart"), so on SessionEnding
-    StellarHub marks itself as quitting and lets every close through."""
+    StellarHub marks itself as quitting and lets every close through. A session end that was called off (another
+    program held it up and the user chose Cancel) is undone a minute later: session_end_cancelled."""
     try:
         import clr  # noqa: F401
         clr.AddReference("System")
         from Microsoft.Win32 import SystemEvents, SessionEndingEventHandler
 
         def ending(sender, args):
-            api._quitting = True
-            try:
-                from .engine import autopilot
-                autopilot.stop()
-            except Exception:
-                pass
+            session_ending(api)
         SystemEvents.SessionEnding += SessionEndingEventHandler(ending)
         api._session_handler = ending  # keep a reference so it is not collected
     except Exception as e:
         print("session end hook:", e)
+
+
+def watch_system_theme(api):
+    """Match Windows (light mode, 3.0.0): when Windows switches between light and dark, every window hears it at once
+    (SH.emit('systheme', {light}); core.js applies it unless the user chose Light or Dark), with the window shown or
+    hidden in the tray, without a reload. The same .NET SystemEvents as SessionEnding above; the event comes for many
+    preferences, so only a real change of the apps theme is told."""
+    from . import winmgr
+    try:
+        import clr  # noqa: F401
+        clr.AddReference("System")
+        from Microsoft.Win32 import SystemEvents, UserPreferenceChangedEventHandler
+        seen = {"light": winmgr.apps_light()}
+
+        def changed(sender, args):  # on SystemEvents' own thread: never wait here
+            threading.Thread(target=system_theme_changed, args=(api, seen), daemon=True, name="systheme").start()
+        SystemEvents.UserPreferenceChanged += UserPreferenceChangedEventHandler(changed)
+        api._theme_handler = changed  # keep a reference so it is not collected
+    except Exception as e:
+        print("theme watch:", e)
+
+
+def system_theme_changed(api, seen, settle=0.3):
+    """Reads Windows' apps theme; a change goes to every window. pywebview's own handler for the same event sets the
+    window's dark-mode attribute from the Windows theme: a moment later the frame is put back to the mode the interface
+    resolved last (api._light; so a Dark chosen in Settings stays dark on a light Windows, and a Match Windows switch,
+    which the page tells through set_color_mode, wins whenever it arrives)."""
+    from . import winmgr
+    light = winmgr.apps_light()
+    if light is None:
+        return False
+    told = light != seen.get("light")
+    if told:
+        seen["light"] = light
+        print(f"[theme] Windows switched to {'light' if light else 'dark'}", flush=True)
+        api._emit_all("systheme", {"light": light})
+    time.sleep(settle)
+    try:
+        api.set_color_mode(getattr(api, "_light", False))
+    except Exception as e:
+        print("theme:", e)
+    return told
+
+
+SESSION_END_CANCELLED_AFTER = 60  # s: still running this long after Windows said the session ends, it did not
+_AUTOPILOT_THREADS = ("autopilot", "autopilot-worker")
+
+
+def _autopilot_alive():
+    return any(t.is_alive() and t.name in _AUTOPILOT_THREADS for t in threading.enumerate())
+
+
+def session_ending(api, after=SESSION_END_CANCELLED_AFTER):
+    """SessionEnding (on .NET's SystemEvents thread: returns at once). Every close goes through from now on and the
+    Autopilot stops; a timer undoes both if this process is still running a minute later (session_end_cancelled)."""
+    api._quitting = True
+    try:  # a profile that is on puts everything back before Windows ends the session (3.0.0)
+        from .engine import profiles
+        profiles.restore(reopen=False)   # (the apps it closed are not opened again while Windows signs out)
+    except Exception as e:
+        print("[session] profile:", e)
+    gen = api._session_end_gen = getattr(api, "_session_end_gen", 0) + 1
+    was_on = _autopilot_alive()
+    try:
+        from .engine import autopilot
+        autopilot.stop()
+    except Exception:
+        pass
+    t = threading.Timer(after, session_end_cancelled, (api, gen, was_on))
+    t.daemon = True
+    t.start()
+    return t
+
+
+def session_end_cancelled(api, gen, autopilot_was_on, poll=10.0, tries=60):
+    """A sign-out, restart or shutdown that was called off: Windows ends the processes within seconds of the real
+    thing, so a StellarHub still running a minute later is staying. It stayed marked as quitting for good: Alt+F4 and
+    the taskbar's Close quit it (without the "still running" question) instead of hiding it in the tray, and its
+    Autopilot no longer ran any routine. Both come back, unless the user really quit meanwhile or another session
+    end began (gen). The Autopilot starts again once its threads have ended (stop() lets a routine finish), never two."""
+    lock = getattr(api, "_quit_lock", None) or threading.Lock()
+    with lock:  # quit() marks itself started under this lock: never clears the flag of a quit under way
+        if getattr(api, "_session_end_gen", 0) != gen or getattr(api, "_quit_started", False):
+            return False
+        api._quitting = False
+    print("[session] Windows did not end the session: StellarHub goes on", flush=True)
+    if autopilot_was_on:
+        for _ in range(tries):
+            if getattr(api, "_session_end_gen", 0) != gen or getattr(api, "_quit_started", False):
+                return True
+            if not _autopilot_alive():
+                try:
+                    from .engine import autopilot
+                    autopilot.start()
+                except Exception as e:
+                    print("[session] autopilot:", e, flush=True)
+                break
+            time.sleep(poll)
+    return True

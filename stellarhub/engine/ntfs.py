@@ -17,13 +17,17 @@ Format notes (as used by analyzeMFT, ntfs-core, go-ntfs and the NTFS documentati
   there can be a DOS 8.3 name and several hard links), 0x80 $DATA (the unnamed one is the file content; when
   it lives outside the record, its real and allocated sizes are in the attribute header), 0x20 attribute list.
 Known traps handled: torn records (fixup mismatch) are skipped; hard links are counted once (first name);
-DOS 8.3 names are replaced by the long name; a file's size can sit in an extension record; the MFT itself can
-be fragmented (its own data runs are followed); OneDrive placeholders (offline / recall flags) are marked.
+DOS 8.3 names are replaced by the long name; a big fragmented file's size is in the piece of its $DATA that
+starts at VCN 0, wherever that piece sits (base or extension record: every record is read, so its attribute list
+isn't needed); the MFT itself can be fragmented (its own data runs are followed, also when they no longer fit in
+record 0 and continue in extension records listed by its $ATTRIBUTE_LIST, see _mft_pieces); OneDrive placeholders
+(offline / recall flags) are marked.
 """
 import os
 import struct
 import time
 from array import array
+from bisect import bisect_right
 
 U16 = struct.Struct("<H").unpack_from
 U32 = struct.Struct("<I").unpack_from
@@ -44,10 +48,19 @@ FA_CLOUD = 0x1000 | 0x400000
 ROOT = 5                                  # record number of the root folder
 KEEP_NAME_BYTES = 1024 * 1024             # same threshold as storage.FILE_MIN: smaller files are grouped there
 _KEEP = {"pagefile.sys", "hiberfil.sys", "swapfile.sys", "dumpstack.log.tmp"}
+MAX_CLUSTER = 2 * 1024 * 1024             # the biggest cluster NTFS formats (Windows 10 1709 and later)
+MAX_PIECES = 16384                        # MFT data pieces in its attribute list (each maps ~200 fragments)
+MAX_PASSES = 64                           # bootstrap passes over them (a real MFT needs one or two)
+MAX_SIZE = (1 << 63) - 1                  # what the size arrays hold; a bigger size can only be a damaged record
+STALL_SECS = 120                          # the readers made no progress this long: something is wrong, use the walker
 
 
 class NotAvailable(Exception):
     """The MFT can't be read here (no admin rights, not NTFS, unexpected layout): use the folder walker."""
+
+
+class NotNtfs(NotAvailable):
+    """The volume is not NTFS (FAT32, exFAT, ReFS...): there the folder walker is the normal way, not a fallback."""
 
 
 def _open(volume):
@@ -65,23 +78,31 @@ def _boot(f):
     f.seek(0)
     f.readinto(b)
     if b[3:11] != b"NTFS    ":
-        raise NotAvailable("not an NTFS volume")
+        raise NotNtfs("not an NTFS volume")
     sector = U16(b, 0x0B)[0]
     spc = b[0x0D]
+    if sector not in (512, 1024, 2048, 4096) or not spc or 0x80 < spc < 0xF4:
+        raise NotAvailable("unexpected sector or cluster size")
     cluster = sector * (spc if spc <= 0x80 else 1 << (256 - spc))
+    if cluster & (cluster - 1) or cluster > MAX_CLUSTER:
+        raise NotAvailable("unexpected cluster size")
     mft_lcn = I64(b, 0x30)[0]
     c = b[0x40] if b[0x40] < 0x80 else b[0x40] - 256
     rec = c * cluster if c > 0 else 1 << -c
     return sector, cluster, mft_lcn, rec
 
 
-def _fixup(b, off, rec, sector):
-    """Restore the last 2 bytes of each sector of the record. False if the record is torn (being written)."""
+def _fixup(b, off, rec, sector=512):
+    """Restore the last 2 bytes of each 512-byte stride of the record. False if the record is torn (being written).
+    The stride is always 512 bytes, whatever the disk's sector size: on a 4K-native disk a 1 KB record still has
+    two strides (using the 4096-byte sector skipped every fixup there and left check values inside the record)."""
     usa = U16(b, off + 4)[0]
     n = U16(b, off + 6)[0]
+    if usa < 0x28 or usa + 2 * n > rec or n < 2:
+        return False
     usn = b[off + usa:off + usa + 2]
     for i in range(1, n):
-        p = off + i * sector - 2
+        p = off + i * 512 - 2
         if p + 2 > off + rec:
             break
         if b[p:p + 2] != usn:
@@ -91,15 +112,24 @@ def _fixup(b, off, rec, sector):
     return True
 
 
-def _runs(b, a):
-    """Data runs of a non-resident attribute: [(first cluster or None if sparse, number of clusters)]."""
+def _runs(b, a, end=None):
+    """Data runs of a non-resident attribute: [(first cluster or None if sparse, number of clusters)].
+    Each attribute record's runs start from cluster 0 (the first one is absolute, the rest relative to it).
+    With `end` (the end of the record), a run list that runs past it or is malformed raises NotAvailable."""
+    lim = len(b) if end is None else end
+    if a + 0x40 > lim:
+        raise NotAvailable("a non-resident attribute header runs past its record")
     p = a + U16(b, a + 0x20)[0]
     out, lcn = [], 0
     while True:
+        if p >= lim:
+            raise NotAvailable("a data run list runs past its record")
         h = b[p]
         if h == 0:
             break
         ln, lo = h & 0x0F, h >> 4
+        if not ln or ln > 8 or lo > 8 or p + 1 + ln + lo > lim:
+            raise NotAvailable("a data run list is malformed")
         length = int.from_bytes(b[p + 1:p + 1 + ln], "little")
         if lo:
             lcn += int.from_bytes(b[p + 1 + ln:p + 1 + ln + lo], "little", signed=True)
@@ -110,27 +140,243 @@ def _runs(b, a):
     return out
 
 
+def _attrs(b, off, rec):
+    """(offset, type) of each attribute of the record at `off`, stopping at the end marker or a damaged header."""
+    a, end = off + U16(b, off + 0x14)[0], off + rec
+    while a + 16 <= end:
+        t, ln = ATTR_HDR(b, a)
+        if t == 0xFFFFFFFF or ln < 16 or a + ln > end:
+            break
+        yield a, t
+        a += ln
+
+
+def _piece(b, a, end, total):
+    """One piece of the MFT's $DATA: (first VCN, last VCN, runs), checked: its runs cover exactly its VCNs and each
+    one lies inside the volume (`total` clusters), before anything is read through it."""
+    runs = _runs(b, a, end)
+    low, high = U64(b, a + 0x10)[0], U64(b, a + 0x18)[0]
+    if high < low or sum(n for _, n in runs) != high - low + 1:
+        raise NotAvailable(f"the MFT data piece at VCN {low} does not cover its own clusters")
+    for lcn, n in runs:
+        if lcn is None or lcn < 1 or lcn + n > total:
+            raise NotAvailable("an MFT run lies outside the volume")
+    return low, high, runs
+
+
+def _data_piece(b, off, rec, vcn):
+    """The unnamed non-resident $DATA piece of the record at `off` that starts at `vcn`, or None."""
+    for a, t in _attrs(b, off, rec):
+        if t == 0x80 and b[a + 9] == 0 and b[a + 8] and U64(b, a + 0x10)[0] == vcn:
+            return a
+    return None
+
+
+def _read(f, pos, size):
+    b = bytearray(size)
+    f.seek(pos)
+    got = f.readinto(b)
+    if got != size:
+        raise NotAvailable("the volume ended before the MFT did")
+    return b
+
+
+def _alist_value(f, b, a, rec, cluster, total):
+    """The bytes of record 0's $ATTRIBUTE_LIST: inside the record, or in clusters of its own when it is big."""
+    end = a + U32(b, a + 4)[0]            # _attrs checked that the attribute fits in its record
+    if not b[a + 8]:
+        if a + 0x18 > end:
+            raise NotAvailable("the MFT's attribute list runs past its record")
+        size, at = U32(b, a + 0x10)[0], a + U16(b, a + 0x14)[0]
+        if at + size > end:
+            raise NotAvailable("the MFT's attribute list runs past its record")
+        return bytes(b[at:at + size])
+    runs = _runs(b, a, end)
+    size = U64(b, a + 0x30)[0]
+    if size > 4 * 1024 * 1024:      # each entry is ~32 bytes: even a hugely fragmented MFT needs far less
+        raise NotAvailable("the MFT's attribute list is implausibly big")
+    out = bytearray()
+    for lcn, n in runs:
+        if lcn is None or lcn < 1 or lcn + n > total:
+            raise NotAvailable("the MFT's attribute list lies outside the volume")
+        n = min(n, -(-(size - len(out)) // cluster))    # only the clusters that hold the list, whatever a run says
+        out += _read(f, lcn * cluster, n * cluster)
+        if len(out) >= size:
+            break
+    if len(out) < size:
+        raise NotAvailable("the MFT's attribute list is shorter than it says")
+    return bytes(out[:size])
+
+
+def _alist_entries(v):
+    """(type, name length, first VCN, record number, full file reference) of each attribute list entry."""
+    out, p = [], 0
+    while p + 0x1A <= len(v):
+        t, ln = U32(v, p)[0], U16(v, p + 4)[0]
+        if t == 0xFFFFFFFF or ln == 0:
+            break
+        if ln < 0x1A or p + ln > len(v):
+            raise NotAvailable("the MFT's attribute list is damaged")
+        ref = U64(v, p + 0x10)[0]
+        out.append((t, v[p + 6], U64(v, p + 8)[0], ref & REF_MASK, ref))
+        p += ln
+    return out
+
+
+class _Map:
+    """Where each known cluster of the MFT sits on the volume, from the pieces known so far: the runs sorted by the
+    VCN they start at, so a lookup is a bisection however many pieces and runs there are."""
+
+    def __init__(self):
+        self.starts, self.runs = [], []          # VCN where each run starts; (that VCN, LCN, clusters)
+
+    def add(self, piece):
+        v = piece[0]
+        for lcn, n in piece[2]:
+            i = bisect_right(self.starts, v)
+            self.starts.insert(i, v)
+            self.runs.insert(i, (v, lcn, n))
+            v += n
+
+    def lcn(self, vcn):
+        """Cluster of the volume that holds cluster `vcn` of the MFT (None if not known yet)."""
+        i = bisect_right(self.starts, vcn) - 1
+        if i < 0:
+            return None
+        v, lcn, n = self.runs[i]
+        return lcn + vcn - v if vcn < v + n and lcn is not None else None
+
+
+def _mft_record(f, known, r, rec, sector, cluster):
+    """Record r of the MFT read through the pieces known so far (a _Map; fixups applied), or None if it is not
+    mapped yet."""
+    start = r * rec
+    c0, c1 = start // cluster, (start + rec - 1) // cluster
+    lcns = [known.lcn(v) for v in range(c0, c1 + 1)]
+    if None in lcns:
+        return None
+    buf = bytearray()
+    for lcn in lcns:
+        buf += _read(f, lcn * cluster, cluster)
+    o = start - c0 * cluster
+    b = bytearray(buf[o:o + rec])
+    if b[0:4] != b"FILE" or not U16(b, 0x16)[0] & 1 or not _fixup(b, 0, rec, sector):
+        raise NotAvailable(f"MFT extension record {r} is not readable")
+    if U16(b, 4)[0] >= 0x30 and U32(b, 0x2C)[0] != r & 0xFFFFFFFF:
+        raise NotAvailable(f"MFT extension record {r} says it is another record")
+    return b
+
+
+def _mft_pieces(f, b, alist, first, rec, sector, cluster, total, real):
+    """All pieces of the MFT's own $DATA when record 0 carries an attribute list (a very fragmented MFT: its run
+    list did not fit in record 0, the rest sits in extension records, which are records of the MFT itself).
+    Bootstrap: the piece in record 0 (VCN 0..) maps the start of the MFT; every extension record that it maps is
+    read, which can map more of the MFT, until every piece is known. Anything unexpected raises NotAvailable."""
+    entries = _alist_entries(_alist_value(f, b, alist, rec, cluster, total))
+    wanted = sorted({(vcn, r, ref) for t, nl, vcn, r, ref in entries if t == 0x80 and nl == 0})
+    if not wanted or wanted[0][:2] != (0, 0):
+        raise NotAvailable("the MFT's attribute list does not start its data in record 0")
+    if len({vcn for vcn, _, _ in wanted}) != len(wanted):
+        raise NotAvailable("the MFT's attribute list names one data piece twice")
+    if len(wanted) > MAX_PIECES:
+        raise NotAvailable("the MFT's attribute list names implausibly many data pieces")
+    pieces, cache = {0: first}, {0: b}
+    known = _Map()
+    known.add(first)
+    pending = wanted[1:]
+    passes = 0
+    while pending:
+        passes += 1
+        if passes > MAX_PASSES:
+            raise NotAvailable("the MFT's run list takes implausibly many steps to follow")
+        rest = []
+        for vcn, r, ref in pending:
+            if r == 0 or r * rec >= real:
+                raise NotAvailable(f"the MFT's attribute list points to an impossible record ({r})")
+            rb = cache.get(r)
+            if rb is None:
+                rb = _mft_record(f, known, r, rec, sector, cluster)
+                if rb is None:
+                    rest.append((vcn, r, ref))
+                    continue
+                base = U64(rb, 0x20)[0]
+                if base & REF_MASK != 0 or base == 0:
+                    raise NotAvailable(f"MFT extension record {r} does not belong to the MFT")
+                if ref >> 48 and U16(rb, 0x10)[0] != ref >> 48:
+                    raise NotAvailable(f"MFT extension record {r} was reused (sequence number changed)")
+                cache[r] = rb
+            a = _data_piece(rb, 0, rec, vcn)
+            if a is None:
+                raise NotAvailable(f"MFT extension record {r} lacks the data piece at VCN {vcn}")
+            pieces[vcn] = _piece(rb, a, rec, total)
+            known.add(pieces[vcn])
+        if len(rest) == len(pending):
+            raise NotAvailable("part of the MFT's run list sits in records the known part of the MFT doesn't reach")
+        pending = rest
+    return [pieces[v] for v in sorted(pieces)]
+
+
+def _merge(pieces, cluster, alloc, real, total):
+    """One run list from the pieces (ordered by VCN), checked: no gap or overlap between pieces, the clusters add
+    up to the allocated size, the sizes are sane and every run lies inside the volume without overlapping another."""
+    runs, nxt = [], 0
+    for low, high, rs in pieces:
+        if low != nxt:
+            raise NotAvailable("the MFT's data pieces leave a gap or overlap")
+        runs += rs
+        nxt = high + 1
+    if nxt * cluster != alloc or real > alloc or real == 0:
+        raise NotAvailable("the MFT's runs don't add up to its allocated size")
+    spans = []
+    for lcn, n in runs:
+        if lcn is None:
+            continue
+        if lcn < 1 or lcn + n > total:
+            raise NotAvailable("an MFT run lies outside the volume")
+        spans.append((lcn, lcn + n))
+    spans.sort()
+    for (_, e0), (s1, _) in zip(spans, spans[1:]):
+        if s1 < e0:
+            raise NotAvailable("two MFT runs overlap")
+    return runs
+
+
 def layout(volume):
     """Geometry of the volume and where the MFT lives (it can be fragmented): a picklable dict."""
     with _open(volume) as f:
-        sector, cluster, mft_lcn, rec = _boot(f)
-        b = bytearray(max(rec, sector))
-        f.seek(mft_lcn * cluster)
-        f.readinto(b)
-        if b[0:4] != b"FILE" or not _fixup(b, 0, rec, sector):
-            raise NotAvailable("the first MFT record is not readable")
-        a = U16(b, 0x14)[0]
-        while a < rec:
-            t, ln = ATTR_HDR(b, a)
-            if t == 0xFFFFFFFF or ln == 0:
-                break
-            if t == 0x20:
-                raise NotAvailable("the MFT is described by an attribute list (very fragmented MFT)")
-            if t == 0x80 and b[a + 9] == 0 and b[a + 8]:
-                n = U64(b, a + 0x30)[0] // rec
-                return {"volume": volume, "sector": sector, "cluster": cluster, "rec": rec, "n": n, "runs": _runs(b, a)}
-            a += ln
-    raise NotAvailable("the MFT has no data attribute")
+        return _layout(f, volume)
+
+
+def _layout(f, volume):
+    sector, cluster, mft_lcn, rec = _boot(f)
+    if rec < 256 or rec > 65536 or rec & (rec - 1) or not cluster:
+        raise NotAvailable("unexpected file record size")
+    boot = _read(f, 0, 4096)
+    total = U64(boot, 0x28)[0] * sector // cluster       # clusters in the volume
+    if not 0 < mft_lcn < total:
+        raise NotAvailable("the boot sector puts the MFT outside the volume")
+    span = -(-max(rec, sector) // cluster) * cluster      # whole clusters: a raw volume only reads whole sectors
+    b = _read(f, mft_lcn * cluster, span)
+    if b[0:4] != b"FILE" or not _fixup(b, 0, rec, sector):
+        raise NotAvailable("the first MFT record is not readable")
+    alist = data0 = None
+    for a, t in _attrs(b, 0, rec):
+        if t == 0x20 and alist is None:
+            alist = a
+        elif t == 0x80 and b[a + 9] == 0 and b[a + 8] and data0 is None:
+            data0 = a
+    if data0 is None:
+        raise NotAvailable("the MFT has no data attribute")
+    first = _piece(b, data0, rec, total)
+    if first[0] != 0:
+        raise NotAvailable("record 0 does not hold the start of the MFT's runs")
+    alloc, real = U64(b, data0 + 0x28)[0], U64(b, data0 + 0x30)[0]
+    pieces = [first]
+    if alist is not None:
+        pieces = _mft_pieces(f, b, alist, first, rec, sector, cluster, total, real)
+    runs = _merge(pieces, cluster, alloc, real, total)
+    return {"volume": volume, "sector": sector, "cluster": cluster, "rec": rec, "n": real // rec, "runs": runs,
+            "pieces": len(pieces), "bytes": total * cluster}
 
 
 def _segments(lay, r0, r1):
@@ -173,7 +419,8 @@ def parse_range(lay, r0, r1, chunk_mb=8):
     mtime = array("I", bytes(4 * m))
     ext = array("H", bytes(2 * m))
     names, ext_ix, exts = {}, {"": 0}, [""]
-    foreign = {}                                    # base record -> [flags, parent, size, alloc, mtime, name]
+    foreign = {}                                    # base record -> [flags, parent, size (-1: none), alloc, mtime, name]
+    vol = lay.get("bytes") or MAX_SIZE              # no size on disk can be bigger than the volume
     chunk = max(rec, chunk_mb * 1024 * 1024 // rec * rec)
     buf = bytearray(chunk)
     mv = memoryview(buf)
@@ -197,15 +444,18 @@ def parse_range(lay, r0, r1, chunk_mb=8):
                     fl = U16(buf, off + 0x16)[0]
                     if not fl & 1 or not _fixup(buf, off, rec, sector):
                         continue
-                    base = U64(buf, off + 0x20)[0] & REF_MASK
-                    tgt = base if base else r
+                    braw = U64(buf, off + 0x20)[0]
+                    # an extension record of the MFT itself points to record 0: its base field is non-zero only
+                    # through the sequence number, and it must not pass for a base record of its own
+                    base = braw != 0
+                    tgt = braw & REF_MASK if base else r
                     local = r0 <= tgt < r1
                     li = tgt - r0
                     fw = None
                     if not local:
                         fw = foreign.get(tgt)
                         if fw is None:
-                            fw = foreign[tgt] = [0, 0, 0, 0, 0, None]
+                            fw = foreign[tgt] = [0, 0, -1, 0, 0, None]
                     if not base and local:
                         flags[li] |= F_USED | (F_DIR if fl & 2 else 0)
                     a = off + U16(buf, off + 0x14)[0]
@@ -219,39 +469,57 @@ def parse_range(lay, r0, r1, chunk_mb=8):
                     mt = 0
                     fa = 0
                     notlink = 0
-                    while a + 8 <= end:
+                    # Every offset and length below comes from the disk: a value is only read when it lies inside
+                    # its own attribute, and a size that can't be true is ignored (a damaged record never moves a
+                    # read into the next record, never stops the scan and never adds an impossible size).
+                    while a + 0x18 <= end:
                         t, ln = ATTR_HDR(buf, a)
-                        if t == 0xFFFFFFFF or ln == 0 or a + ln > end:
+                        if t == 0xFFFFFFFF or ln < 0x18 or a + ln > end:
                             break
-                        if t == 0x30:
+                        if t == 0x80:
+                            if buf[a + 8]:                         # non-resident: sizes in the header
+                                if ln >= 0x40 and U64(buf, a + 0x10)[0] == 0:   # the first piece holds them
+                                    dsz, dal = U64(buf, a + 0x30)[0], U64(buf, a + 0x28)[0]
+                                    # sparse or compressed: what really sits on the disk is the compressed size
+                                    if U16(buf, a + 0x0C)[0] & 0x80FF:
+                                        disk = U64(buf, a + 0x40)[0] if ln >= 0x48 else -1
+                                    else:
+                                        disk = dal
+                                    if 0 <= disk <= vol and dsz <= dal <= MAX_SIZE and disk <= dal:
+                                        al += disk         # every stream takes room on the disk...
+                                        if buf[a + 9] == 0:
+                                            sz = dsz       # ...the unnamed one is the file's content
+                            elif buf[a + 9] == 0:
+                                vo, vl = U16(buf, a + 0x14)[0], U32(buf, a + 0x10)[0]
+                                if vo + vl <= ln:
+                                    sz = vl
+                        elif t == 0x30:
                             if not buf[a + 8]:
-                                c = a + U16(buf, a + 0x14)[0]
-                                ns = buf[c + 0x41]
-                                # the first name wins (hard links count once); a long name replaces a DOS 8.3 one
-                                if name is None or (pref == 2 and ns != 2):
-                                    name = buf[c + 0x42:c + 0x42 + 2 * buf[c + 0x40]].decode("utf-16-le", "replace")
-                                    pref = ns
-                                    pnt = U64(buf, c)[0] & REF_MASK
-                        elif t == 0x80:
-                            if buf[a + 9] == 0:                    # unnamed stream: the file content
-                                if buf[a + 8]:
-                                    if U64(buf, a + 0x10)[0] == 0:  # the first piece holds the real sizes
-                                        al = U64(buf, a + 0x28)[0]
-                                        sz = U64(buf, a + 0x30)[0]
-                                else:
-                                    sz = U32(buf, a + 0x10)[0]
+                                vo, vl = U16(buf, a + 0x14)[0], U32(buf, a + 0x10)[0]
+                                c = a + vo
+                                nl = buf[c + 0x40] if vo + 0x42 <= ln else 0
+                                if nl and vo + vl <= ln and 0x42 + 2 * nl <= vl:
+                                    ns = buf[c + 0x41]
+                                    # the first name wins (hard links count once); a long name replaces a DOS 8.3 one
+                                    if name is None or (pref == 2 and ns != 2):
+                                        name = buf[c + 0x42:c + 0x42 + 2 * nl].decode("utf-16-le", "replace")
+                                        pref = ns
+                                        pnt = U64(buf, c)[0] & REF_MASK
                         elif t == 0x10:
                             if not buf[a + 8]:
-                                c = a + U16(buf, a + 0x14)[0]
-                                ft = U64(buf, c + 8)[0]
-                                if ft > EPOCH:
-                                    mt = min(0xFFFFFFFF, (ft - EPOCH) // 10_000_000)
-                                fa = U32(buf, c + 0x20)[0]
+                                vo, vl = U16(buf, a + 0x14)[0], U32(buf, a + 0x10)[0]
+                                if vl >= 0x24 and vo + vl <= ln:
+                                    c = a + vo
+                                    ft = U64(buf, c + 8)[0]
+                                    if ft > EPOCH:
+                                        mt = min(0xFFFFFFFF, (ft - EPOCH) // 10_000_000)
+                                    fa = U32(buf, c + 0x20)[0]
                         elif t == 0x20:
                             has_list = True
                         elif t == 0xC0:
-                            if not buf[a + 8] and U32(buf, a + 0x10)[0] >= 4:
-                                if U32(buf, a + U16(buf, a + 0x14)[0])[0] not in LINK_TAGS:
+                            if not buf[a + 8]:
+                                vo, vl = U16(buf, a + 0x14)[0], U32(buf, a + 0x10)[0]
+                                if vl >= 4 and vo + vl <= ln and U32(buf, a + vo)[0] not in LINK_TAGS:
                                     notlink = F_NOTLINK
                         a += ln
                     xf = (F_REPARSE if fa & FA_REPARSE else 0) | (F_CLOUD if fa & FA_CLOUD else 0) | notlink
@@ -260,7 +528,8 @@ def parse_range(lay, r0, r1, chunk_mb=8):
                             flags[li] |= xf
                         if sz >= 0:
                             size[li] = sz
-                            alloc[li] = al
+                        if al:
+                            alloc[li] += al
                         if mt:
                             mtime[li] = mt
                         # the base record's name wins; an extension record's name (another hard link) only
@@ -273,7 +542,8 @@ def parse_range(lay, r0, r1, chunk_mb=8):
                     else:
                         fw[0] |= xf
                         if sz >= 0:
-                            fw[2], fw[3] = sz, al
+                            fw[2] = sz
+                        fw[3] += al
                         if mt:
                             fw[4] = mt
                         if name is not None and fw[5] is None:
@@ -326,15 +596,25 @@ def read(volume, progress=None, cancelled=None, workers=None):
         if pool is not None:
             try:
                 res = [pool.apply_async(parse_range, (lay, a, b)) for a, b in ranges]
+                seen, since = -1, time.monotonic()
                 while not all(r.ready() for r in res):
                     if cancelled and cancelled():
                         pool.terminate()
                         return None
+                    done = counter.value
                     if progress:
-                        progress(min(.99, counter.value / n), counter.value)
+                        progress(min(.99, done / n), done)
+                    # a reader that died (killed, out of memory) never answers: its range would be waited for forever
+                    if done != seen:
+                        seen, since = done, time.monotonic()
+                    elif time.monotonic() - since > STALL_SECS:
+                        raise NotAvailable("the file table readers stopped making progress")
                     time.sleep(.1)
                 parts = [r.get() for r in res]
                 pool.close()
+            except NotAvailable:                      # the volume itself said no: reading it again would too
+                pool.terminate()
+                raise
             except Exception:
                 pool.terminate()
                 parts = []
@@ -387,12 +667,13 @@ def read(volume, progress=None, cancelled=None, workers=None):
                 ext[tgt] = ix or 0
                 xf |= F_NAMED
             flags[tgt] |= xf
-            if sz or al:
-                size[tgt], alloc[tgt] = sz, al
+            if sz >= 0:
+                size[tgt] = sz
+            alloc[tgt] += al
             if mt:
                 mtime[tgt] = mt
     return {"n": n, "flags": flags, "parent": parent, "size": size, "alloc": alloc, "mtime": mtime, "ext": ext,
-            "names": names, "exts": exts, "cluster": lay["cluster"], "record": lay["rec"]}
+            "names": names, "exts": exts, "cluster": lay["cluster"], "record": lay["rec"], "mft_pieces": lay.get("pieces", 1)}
 
 
 def is_link(f):

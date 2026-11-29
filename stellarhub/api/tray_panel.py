@@ -9,7 +9,7 @@ from .. import config, winmgr
 
 class TrayPanelApi:
     # ---------- tray panel (left click on the tray icon) ----------
-    PANEL_W, PANEL_H = 344, 452  # CSS pixels
+    PANEL_W, PANEL_H = 344, 488  # CSS pixels (3.0.0: +36 for the Gaming profile row)
 
     def tray_panel_toggle(self):
         """Shows the panel above the tray icon, or hides it if it is showing."""
@@ -28,7 +28,8 @@ class TrayPanelApi:
         import webview
         self._panel = webview.create_window(
             "StellarHub", url=str(Path(config.UI_DIR) / "tray.html"), js_api=self, width=self.PANEL_W, height=self.PANEL_H,
-            frameless=True, easy_drag=False, on_top=True, resizable=False, hidden=True, focus=True, background_color=config.BG)
+            frameless=True, easy_drag=False, on_top=True, resizable=False, hidden=True, focus=True,
+            background_color=config.bg(winmgr.is_light()))
         pw = self._panel
 
         def loaded():

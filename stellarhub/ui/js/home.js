@@ -32,7 +32,7 @@ function render() {
     <div class="facts">
       <div><b data-count="${PC.facts.drivers ?? ''}">${PC.facts.drivers == null ? dash : 0}</b><span>${t('drivers')}</span></div>
       <div><b data-count="${PC.facts.programs ?? ''}">${PC.facts.programs == null ? dash : 0}</b><span>${t('programs')}</span></div>
-      <div><b data-count="${PC.facts.freeC ?? ''}">0</b><span>${t('GB free on C:')}</span></div>
+      <div><b data-count="${PC.facts.freeC ?? ''}">${PC.facts.freeC == null ? dash : 0}</b><span>${t('GB free on C:')}</span></div>
     </div>
     <div class="h-quick"><button class="btn sec wbtn" data-widget-btn title="${t('Always-on-top widget')}"><span class="wdot"></span><span class="lbl">${t('Widget')}</span></button></div>
   </header>
@@ -50,10 +50,10 @@ function render() {
 
   <aside class="h-col">
     <div class="pan pending" data-intro><h4>${t('To review')}</h4><div id="actRows" class="act-rows"></div><div id="pendList"></div></div>
-    <div class="pan healthp" data-intro data-go="monitor" data-tab="health" role="button" tabindex="0" aria-label="${t('System health')}">
+    <div class="pan healthp" data-intro data-health role="button" tabindex="0" aria-label="${t('System health')}">
       <div class="hh">
         <svg class="g" viewBox="0 0 40 40"><circle cx="20" cy="20" r="16" fill="none" style="stroke:var(--raise2)" stroke-width="4"/><circle id="healthArc" cx="20" cy="20" r="16" fill="none" style="stroke:var(--accent2)" stroke-width="4" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="100.5"/></svg>
-        <div><b id="hTitle">${t('Checking the system…')}</b><span id="hSub">${t('One moment')}</span></div>
+        <div><div class="h-tl"><b id="hTitle">${t('Checking the system…')}</b><span class="chip h-chip" id="hChip" hidden></span></div><span id="hSub">${t('One moment')}</span></div>
       </div>
       <div class="hs">
         <div>${t('Temperatures')}<b id="hTemp">${dash}</b></div>
@@ -106,11 +106,13 @@ tickers.add(dt => {
   if (!built || (state.view !== 'home' && !SH.homeAnimating)) return;
   rows.forEach(r => { if (r.s.idle && r.drawn) return; r.s.step(dt); if (Math.abs(r.s.v - r.s.t) < .002 && Math.abs(r.s.vel) < .06) r.s.set(r.s.t); /* the last half pixel of the tail is not worth a repaint per frame */ const tf = `scaleX(${r.s.v.toFixed(3)})`; if (tf !== r.tf) { r.tf = tf; r.bar.style.transform = tf; } r.drawn = true; });
 });
-/* the health card is a link to Live Monitor > Health: Enter or Space opens it like a click */
-home.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('.healthp[data-go]')) { e.preventDefault(); e.target.click(); } });
+/* the health card opens Health over time (js/health.js; its sheet has the way to Live Monitor > Health): Enter or Space
+   opens it like a click */
+home.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches && e.target.matches('.healthp[data-health]')) { e.preventDefault(); e.target.click(); } });
 home.addEventListener('click', e => {
   const v = e.target.closest('.vit[data-comp]'); if (v) { SH.openComponent(v.dataset.comp, v); return; }
   const a = e.target.closest('[data-act-go]'); if (a) { SH.activity.open(a.dataset.actGo, { tab: a.dataset.tab || '' }); return; }
+  const hc = e.target.closest('.healthp[data-health]'); if (hc) { if (SH.health) SH.health.open(hc); else SH.go('monitor', { tab: 'health' }); return; }
   const p = e.target.closest('[data-go]'); if (p) SH.go(p.dataset.go, { tab: p.dataset.tab });
 });
 
@@ -176,9 +178,11 @@ SH.on('activity', renderActs);
 /* ---------- real health ---------- */
 async function loadHealth() {
   let h; try { h = await SH.engine('system', 'health'); } catch { h = null; }
+  if (SH.health) setTimeout(SH.health.card);   /* the trend chip and the card's label (js/health.js) */
   if (!h) { $('#hTitle').textContent = t('System health'); $('#hSub').textContent = t('Only checked inside the app'); return; }
   const errs = h.deviceErrors || 0; const av = (h.antivirus || []).find(a => !/defender/i.test(a)) || (h.defender ? t('Defender on') : (h.antivirus || [])[0]);
   const ok = errs === 0 && (av || h.defender);
+  $('.healthp').dataset.status = ok ? 'good' : errs ? 'look' : 'noav';
   $('#hTitle').textContent = ok ? t('System health: good') : errs ? t('System health: needs a look') : t('System health: no antivirus');
   $('#hSub').textContent = errs ? (errs > 1 ? t('{n} devices with errors', { n: errs }) : t('{n} device with errors', { n: errs })) : t('No device errors');
   $('#hSub').title = (h.errorNames || []).join('\n');
@@ -191,8 +195,11 @@ async function loadHealth() {
 /* ---------- coming up (Autopilot routines) and recently (real activity) ---------- */
 function renderNext() {
   const box = $('#nxNext'); if (!box) return;
-  const rs = (state.settings.autopilotRoutines || []).filter(r => r.enabled !== false && !r.paused).slice(0, 3);
-  box.innerHTML = rs.length ? rs.map(r => `<button class="nx" data-go="autopilot" data-tab="calendar"><span class="ni">${ic('autopilot')}</span><span class="nt"><b>${esc(r.name || t('Routine'))}</b><span>${esc(r.summary || t('Scheduled task'))}</span></span></button>`).join('')
+  /* the routines that are on (a routine's switch is r.on), the next run first, with Scheduled Tasks' own "Next: ..." line */
+  const all = Array.isArray(state.settings.autopilotRoutines) ? state.settings.autopilotRoutines : [];
+  const rs = SH.autopilotUpcoming ? SH.autopilotUpcoming(all, 3) : all.filter(r => r && r.on).slice(0, 3).map(r => ({ r, text: '' }));
+  box.innerHTML = rs.length ? rs.map(({ r, text }) => `<button class="nx" data-go="autopilot" data-tab="calendar"><span class="ni">${ic('autopilot')}</span><span class="nt"><b>${esc(r.name || t('Routine'))}</b><span>${esc(text || t('Scheduled task'))}</span></span></button>`).join('')
+    : all.length ? `<div class="nx-empty"><span>${t('None of your routines is on.')}</span><button class="btn sm sec" data-go="autopilot" data-tab="routines">${ic('autopilot')}${t('Scheduled Tasks')}</button></div>`
     : `<div class="nx-empty"><span>${t('No routines yet.')}</span><button class="btn sm sec" data-go="autopilot" data-tab="routines">${ic('plus')}${t('Create one')}</button></div>`;
 }
 function renderRecent() {

@@ -22,7 +22,11 @@ const LANGS = [
 ];
 /* the dictionary files every language may have (missing ones are simply skipped) */
 const AREAS = ['common', 'shell', 'home', 'sheet', 'widget', 'monitor', 'drivers', 'remover', 'updater', 'storage',
-  'optimizer', 'tester', 'autopilot', 'model3d', 'engine', 'hangar', 'privacy', 'benchmark', 'backups', 'tray'];
+  'optimizer', 'tester', 'autopilot', 'model3d', 'engine', 'hangar', 'privacy', 'benchmark', 'backups', 'tray',
+  /* 3.0.0, one area per feature: Light mode (WP1), Health over time (WP2), Profiles (WP3), Weekly report (WP4) */
+  'appearance', 'health', 'profiles', 'weekly',
+  /* Liquid glass (js/glassfx.js, an experiment) */
+  'glassfx'];
 const CODES = LANGS.map(l => l[0]);
 
 function systemLang() {

@@ -280,15 +280,19 @@ function rowBusy(id, label) {
 
 /* ---------------- install queue ---------------- */
 const Q = { list: [], running: false, paused: false, timer: 0, total: new Spring(0, 80, 17) };
+/* by id, not by object: a check while the queue runs makes new objects for the same updates, and the rows then offered
+   Update again for what was installing, and Update all queued it a second time (two winget runs of one package) */
+const inQueue = it => Q.list.some(q => q.it.id === it.id && ['queued', 'down', 'inst'].includes(q.st));
 function enqueue(ids) {
   let added = 0;
-  ids.forEach(id => { const it = typeof id === 'object' ? id : S.byId[id]; if (!it || it.done || Q.list.some(q => q.it === it && ['queued', 'down', 'inst'].includes(q.st))) return;
+  ids.forEach(id => { const it = typeof id === 'object' ? id : S.byId[id]; if (!it || it.done || inQueue(it)) return;
     Q.list.push({ it, st: 'queued', p: 0, ph: 0, sp: new Spring(0, 140, 20) }); added++; });
   if (added) { renderQueue(true); startQueue(); }
   return added;
 }
 function startQueue() {
-  if (Q.running) return; Q.askedAdmin = false; Q.running = true; Q.paused = false;
+  if (Q.running) { if (REAL && !Q.paused) runQueueReal(); return; }  /* resumed or retried while some still run */
+  Q.askedAdmin = false; Q.running = true; Q.paused = false;
   Q.act = SH.activity.start(ID, { key: 'queue', label: t('Installing updates'), go: { tab: 'overview' } }); queueAct();
   if (REAL) runQueueReal(); else { clearInterval(Q.timer); Q.timer = setInterval(stepQueue, 60); }
   renderQueueHead();
@@ -300,33 +304,59 @@ function payload(it) {
   if (it.kind === 'defender') return { kind: 'defender', name: it.name };
   return { kind: it.kind, pkgs: it.pkgs, name: it.name };
 }
-async function runQueueReal() {
+/* winget updates run up to PAR at once, each its own engine job: a download no longer waits for the installer before
+   it. Windows Update, Defender, pip and npm run alone, as before (Windows installs one thing at a time), and so does an
+   installer opened for the user to answer ("Open the installer"): silent ones beside it would only find Windows
+   Installer busy. */
+const PAR = 3;
+const busyQ = () => Q.list.filter(q => q.st === 'down' || q.st === 'inst');
+const alone = q => q.it.kind !== 'winget' || !!q.interactive;
+const qWait = () => new Promise(r => (Q.waiters || (Q.waiters = [])).push(r));
+const qWake = () => { const w = Q.waiters || []; Q.waiters = []; w.forEach(f => f()); };
+function runQueueReal() {
+  Q.workers = Q.workers || 0;
+  while (Q.workers < PAR) { Q.workers++; queueWorker().catch(e => console.error(e)).finally(queueWorkerDone); }
+}
+function queueWorkerDone() {
+  if (--Q.workers > 0) return;
+  Q.running = false; renderQueueHead(); finishedToast(); publishPending();
+  if (Q.list.some(q => q.st === 'done' && q.it.kind === 'winget')) setTimeout(() => scanApps(true, 'quiet'), 1500);
+  if (Q.list.some(q => q.st === 'done' && (q.it.kind === 'pip' || q.it.kind === 'npm')) && S.devScanned) setTimeout(() => scanDev(true, 'quiet'), 1500);
+}
+async function queueWorker() {
   for (;;) {
-    if (Q.paused) break;
-    const cur = Q.list.find(q => q.st === 'queued'); if (!cur) break;
-    const it = cur.it;
-    if (it.admin && !state.admin) { cur.st = 'admin'; if (!Q.askedAdmin) { Q.askedAdmin = true; SH.requireAdmin(t('to install Windows updates.')); } updQRow(cur); continue; }
+    if (Q.paused) return;
+    const cur = Q.list.find(q => q.st === 'queued'); if (!cur) return;
+    const it = cur.it, busy = busyQ();
+    if (busy.length && (alone(cur) || busy.some(alone))) { await qWait(); continue; }
+    if (it.admin && !state.admin) { cur.st = 'admin'; if (!Q.askedAdmin) { Q.askedAdmin = true; SH.requireAdmin(t('to install Windows updates.')); } updQRow(cur); unqueued(it); continue; }
     cur.st = 'down'; cur.p = 0; updQRow(cur); scrollQ(cur);
-    const job = SH.job(ID, 'install', [[payload(it)]], { sound: 'task', onProgress: m => {
+    const pl = payload(it); if (cur.interactive && it.kind === 'winget') pl.interactive = true;
+    const job = SH.job(ID, 'install', [[pl]], { sound: 'task', onProgress: m => {
       const s = m.data && m.data.items && m.data.items[0]; if (!s) return;
       const st = s.st === 'queued' ? 'down' : s.st; if (s.mb) cur.mb = s.mb; cur.p = s.p || 0;
+      /* wait: Windows refused it while another installation runs, and it tries again in a moment (engine: updater._winget_install) */
+      if (!!s.wait !== !!cur.wait) { cur.wait = !!s.wait; cur.st = st; updQRow(cur); return; }
       if (st !== cur.st && ['down', 'inst'].includes(st)) { cur.st = st; updQRow(cur); } else updQRow(cur, true);
     }, onLog: lines => { const l = lines.filter(x => x && !/^[\s\-\\|/█▒]+$/.test(x)).pop(); if (l) cur.last = l; } });
     cur.job = job;
     try {
       const res = await job; const s = (res && res.items && res.items[0]) || { st: 'fail', msg: t('No answer from the engine') };
-      cur.st = s.st === 'queued' ? 'fail' : s.st; cur.msg = s.msg; if (res && res.reboot) S.reboot = true;
-    } catch (e) { cur.st = e.cancelled ? 'cancel' : 'fail'; cur.msg = e.message; }
+      cur.st = s.st === 'queued' ? 'fail' : s.st; cur.msg = s.msg; cur.info = s.info || null; if (res && res.reboot) S.reboot = true;
+    } catch (e) { cur.st = e.cancelled ? 'cancel' : 'fail'; cur.msg = e.message; cur.info = null; }
+    cur.wait = false;
     if (cur.cancelAfter && cur.st !== 'done') cur.st = 'cancel';
-    if (cur.st === 'done') { it.done = true; onItemDone(it); SH.logActivity(t('{name} updated', { name: dn(it.name) }), { sub: it.to && it.kind !== 'wu' ? t('to version {v}', { v: it.to }) : (it.kb || ''), ic: 'updater', go: ID, tab: 'apps' }); }
+    /* whatever goes wrong below, the other workers are woken: else they wait for good and the queue never ends */
+    try {
+    if (cur.st === 'done') { it.done = true; onItemDone(it); SH.logActivity(t('{name} updated', { name: dn(it.name) }), { sub: it.to && it.kind !== 'wu' ? t('to version {v}', { v: it.to }) : (it.kb || ''), ic: 'updater', go: ID, tab: 'apps', x: { k: 'upd', n: 1 } }); }
     /* a failed update stays in the history too, with the reason: nobody should believe it was installed */
     else if (cur.st === 'fail') SH.logActivity(t('{name} could not be updated', { name: dn(it.name) }), { sub: String(cur.msg || t('Something went wrong.')).slice(0, 120), ic: 'alert', go: ID, tab: 'apps' });
-    updQRow(cur);
-    if (cur.cancelAfter) { Q.list.forEach(q => { if (q.st === 'queued') { q.st = 'cancel'; updQRow(q); } }); break; }
+    updQRow(cur); if (cur.st !== 'done') unqueued(it);
+    } catch (e) { console.error(e); }
+    qWake();
+    /* Cancel while this one installed: Cancel itself cancelled everything queued then, so what is queued now was added
+       after it (the user wants it) and this worker goes on with it instead of cancelling it too */
   }
-  Q.running = false; renderQueueHead(); finishedToast(); publishPending();
-  if (Q.list.some(q => q.st === 'done' && q.it.kind === 'winget')) setTimeout(() => scanApps(true, 'quiet'), 1500);
-  if (Q.list.some(q => q.st === 'done' && (q.it.kind === 'pip' || q.it.kind === 'npm')) && S.devScanned) setTimeout(() => scanDev(true, 'quiet'), 1500);
 }
 /* --- sample: simulation --- */
 function stepQueue() {
@@ -356,7 +386,16 @@ function finishedToast() {
   if (act && act.end({ ok: !(fail && !done), summary: msg.join(' '), error: fail && !done ? msg.join(' ') : '', kind })) return;
   SH.toast(msg.join(' '), S.reboot ? { kind, action: { label: t('Restart now'), run: () => SH.toast(t('Save your work and restart from the Start menu when you can.')) }, group: 'upd-done' } : { kind, group: 'upd-done' });
 }
+/* an update that ended without installing (failed, cancelled, waiting for admin mode): its rows offer Update again.
+   They kept a disabled "Queued" until the tab was drawn again, and the pip and npm buttons kept it for good. */
+function unqueued(it) {
+  if (inQueue(it)) return;
+  $$(`#v-${ID} [data-item="${CSS.escape(it.id)}"] .u-act button[disabled]`).forEach(b => { if (b.hasAttribute('data-queued') || b.dataset.one === it.id) b.outerHTML = `<button class="btn sm sec" data-one="${esc(it.id)}">${t('Update')}</button>`; });
+  if ((it.kind === 'pip' || it.kind === 'npm') && !Q.list.some(q => q.it.kind === it.kind && ['queued', 'down', 'inst'].includes(q.st)))
+    $$(`#v-${ID} [data-pkgo="${it.kind}"]`).forEach(g => { if (!g.disabled) return; g.disabled = false; g.innerHTML = `${ic('download')}${t('Update packages')}`; });
+}
 function onItemDone(it) {
+  const now = S.byId[it.id]; if (now) now.done = true;  /* the same update, listed again by a check meanwhile */
   S.sel.delete(it.id);
   $$(`#v-${ID} [data-item="${CSS.escape(it.id)}"]`).forEach(row => markDone(row));
   refreshBadge(); updateOverviewCounts(); updateSelBars();
@@ -373,10 +412,69 @@ function qRowHTML(q, i) {
 }
 function qStateText(q) {
   const tot = q.mb || q.it.mb;
+  if (q.wait && q.st === 'down') return t('Waiting for another installation to finish…');
   if (q.st === 'down') return tot ? t('Downloading, {got} of {total}', { got: mb(tot * q.p), total: mb(tot) }) : q.p ? t('Downloading, {pct}%', { pct: Math.round(q.p * 100) }) : t('Downloading…');
   if (q.st === 'inst') return q.cancelAfter ? t('Installing; will stop when it finishes') : t('Installing…');
-  if (q.st === 'fail') return esc(q.msg || t('Error'));
+  if (q.st === 'fail') return failHTML(q);
   return QST[q.st];
+}
+/* a failed update: the plain sentence (never a path), then what can be done; the codes and the installer's log stay
+   behind Details */
+function failHTML(q) {
+  const i = Q.list.indexOf(q), f = q.info;
+  if (!f) return `<span class="u-qmsg">${esc(q.msg || t('Error'))}</span>`;
+  let h = `<span class="u-qmsg" title="${esc(f.text || q.msg || '')}">${esc(f.msg || q.msg || t('Error'))}</span>${f.hint ? `<span class="u-qhint">${esc(f.hint)}</span>` : ''}`;
+  const held = (f.held || []).join(', '), acts = [];
+  acts.push(`<button class="u-qlink" data-qdet="${i}" aria-expanded="${q.det ? 'true' : 'false'}">${q.det ? t('Hide details') : t('Details')}</button>`);
+  if (held && f.log) acts.push(`<button class="btn sm sec" data-qclose="${i}">${t('Close {name} and retry', { name: esc(held) })}</button>`);
+  if (f.interactive && q.it.kind === 'winget' && q.it.source !== 'msstore') acts.push(`<button class="btn sm ghost" data-qopen="${i}">${t('Open the installer')}</button>`);
+  h += `<span class="u-qfx">${acts.join('')}</span>`;
+  if (q.det) {
+    const rows = [[t('winget code'), f.code], [t('Installer code'), f.icode], [t('Failed step'), f.step], [t('In use by'), held], [t('Log'), f.log]].filter(r => r[1] != null && r[1] !== '' && r[1] !== '?');
+    h += `<span class="u-qdet">${rows.map(([k, v]) => `<span><em>${esc(k)}</em><code>${esc(String(v))}</code></span>`).join('')}${f.log ? `<span class="u-qfx"><button class="u-qlink" data-qlog="${i}">${t('Open the log')}</button><button class="u-qlink" data-qdir="${i}">${t('Open folder')}</button></span>` : ''}</span>`;
+  }
+  return h;
+}
+/* only a failed or cancelled row: a second Retry (or "Close and retry" answered while the first one already retried it)
+   must not put an update that is installing back in the queue, where another worker would start it a second time */
+function retryQ(q, interactive) {
+  if (q.st !== 'fail' && q.st !== 'cancel') return;
+  q.st = 'queued'; q.p = 0; q.ph = 0; q.msg = null; q.info = null; q.det = false; q.interactive = !!interactive; q.cancelAfter = false; q.told = false; q.sp.set(0); updQRow(q); startQueue();
+}
+/* our own confirmation (no confirm()), in the queue's dialog style */
+function askUpd(title, text, yes) {
+  return new Promise(res => {
+    const v = $(`#v-${ID}`); let d = $('.u-confirm', v); if (d) { if (d._off) d._off(); d.remove(); }
+    d = document.createElement('div'); d.className = 'u-confirm';
+    d.innerHTML = `<div class="u-cbox pan" role="dialog" aria-modal="true"><h3>${esc(title)}</h3><p class="muted">${esc(text)}</p>
+      <div class="u-cbtns"><button class="btn ghost" data-cno>${t('Cancel')}</button><button class="btn pri" data-cyes>${esc(yes)}</button></div></div>`;
+    v.appendChild(d);
+    anim(d, [{ opacity: 0 }, { opacity: 1 }], { d: 200 }); anim($('.u-cbox', d), [{ opacity: 0, transform: 'translate3d(0,14px,0) scale(.96)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring });
+    let shut = false;
+    const close = yes => { if (shut) return; shut = true; removeEventListener('keydown', key, true); anim(d, [{ opacity: 1 }, { opacity: 0 }], { d: 160 }).finished.then(() => d.remove()).catch(() => d.remove()); res(yes); };
+    const key = e => { if (e.key === 'Escape' && d.isConnected && !shut) { e.preventDefault(); e.stopImmediatePropagation(); close(false); } };
+    addEventListener('keydown', key, true); d._off = () => removeEventListener('keydown', key, true);
+    d.addEventListener('click', e => { if (e.target === d || e.target.closest('[data-cno]')) close(false); else if (e.target.closest('[data-cyes]')) close(true); });
+  });
+}
+/* "Close X and retry": only what the installer's log named; the engine checks that again and never closes Windows' or
+   security processes */
+async function closeAndRetry(q) {
+  const f = q.info; if (!f || !(f.held || []).length || q.st !== 'fail') return;
+  const name = f.held.join(', ');
+  if (!await askUpd(t('Close {name}?', { name }), t('StellarHub closes {name} so the installer can replace its files, then tries again. Anything unsaved in it is lost.', { name }), t('Close and retry'))) return;
+  if (q.st !== 'fail') return;
+  let r = { closed: f.held, denied: [], gone: [] };
+  if (REAL) { try { r = await SH.engine(ID, 'close_held', f.log, f.held); } catch (e) { SH.toast(t("Couldn't do it: {error}", { error: e.message }), { kind: 'error' }); return; } }
+  if (q.st !== 'fail') return;  /* retried meanwhile */
+  if (r && r.denied && r.denied.length) { const n = r.denied.join(', '); SH.toast(state.admin ? t('Windows did not allow closing {name}.', { name: n }) : t('Windows did not allow closing {name}: try administrator mode.', { name: n }), { kind: 'error' }); return; }
+  retryQ(q);
+}
+async function openLog(q, folder) {
+  const f = q.info; if (!f || !f.log) return;
+  if (!REAL) { SH.toast(t('The log would open here.')); return; }
+  let ok = false; try { ok = await SH.engine(ID, 'open_log', f.log, !!folder); } catch { ok = false; }
+  if (!ok) SH.toast(t("Couldn't open the log."), { kind: 'error' });
 }
 function qIcon(q) {
   if (q.st === 'done') return `<svg class="i u-okmark" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`;
@@ -458,11 +556,11 @@ tickers.add(dt => {
   if (!moving && !Q.running) Q.dirty = false;
 });
 function queueClicks(e) {
-  if (e.target.closest('[data-qpause]')) { Q.paused = !Q.paused; if (!Q.paused && REAL && !Q.running) startQueue(); renderQueueHead(); SH.toast(Q.paused ? (REAL ? t('Stops after what is installing now finishes.') : t('Queue paused.')) : t('Resuming.'), { group: 'upd-q' }); return true; }
+  if (e.target.closest('[data-qpause]')) { Q.paused = !Q.paused; if (!Q.paused && REAL) startQueue(); renderQueueHead(); SH.toast(Q.paused ? (REAL ? t('Stops after what is installing now finishes.') : t('Queue paused.')) : t('Resuming.'), { group: 'upd-q' }); return true; }
   if (e.target.closest('[data-qresume]')) { Q.paused = false; startQueue(); return true; }
   if (e.target.closest('[data-qcancel]')) {
     Q.list.forEach(q => {
-      if (q.st === 'queued') { q.st = 'cancel'; updQRow(q); }
+      if (q.st === 'queued') { q.st = 'cancel'; updQRow(q); unqueued(q.it); }
       else if (q.st === 'down' && q.job) q.job.cancel();
       else if (q.st === 'inst') { q.cancelAfter = true; updQRow(q, true); }
       else if (!REAL && ['down', 'inst'].includes(q.st)) { q.st = 'cancel'; updQRow(q); }
@@ -471,7 +569,11 @@ function queueClicks(e) {
     renderQueueHead(); rerenderAll(); SH.toast(REAL && Q.list.some(q => q.cancelAfter) ? t('What is installing now will finish; the rest is cancelled.') : t('Queue cancelled. What was already installed stays.'), { group: 'upd-q' }); return true;
   }
   if (e.target.closest('[data-qclear]')) { Q.list = Q.list.filter(q => ['down', 'inst'].includes(q.st)); $(`#v-${ID} .u-qlist`).innerHTML = ''; renderQueue(); return true; }
-  const r = e.target.closest('[data-retry]'); if (r) { const q = Q.list[+r.dataset.retry]; q.st = 'queued'; q.p = 0; q.ph = 0; q.msg = null; q.cancelAfter = false; q.told = false; q.sp.set(0); updQRow(q); startQueue(); return true; }
+  const r = e.target.closest('[data-retry]'); if (r) { const q = Q.list[+r.dataset.retry]; if (q) retryQ(q); return true; }
+  const qd = e.target.closest('[data-qdet]'); if (qd) { const q = Q.list[+qd.dataset.qdet]; if (q) { q.det = !q.det; updQRow(q); } return true; }
+  const qc = e.target.closest('[data-qclose]'); if (qc) { const q = Q.list[+qc.dataset.qclose]; if (q) closeAndRetry(q); return true; }
+  const qo = e.target.closest('[data-qopen]'); if (qo) { const q = Q.list[+qo.dataset.qopen]; if (q && q.st === 'fail') { retryQ(q, true); SH.toast(t('The installer will open: follow its steps.'), { group: 'upd-q' }); } return true; }
+  const ql = e.target.closest('[data-qlog],[data-qdir]'); if (ql) { const q = Q.list[+(ql.dataset.qlog || ql.dataset.qdir)]; if (q) openLog(q, !!ql.dataset.qdir); return true; }
   if (e.target.closest('[data-admin]')) { SH.go('admin'); return true; }
   return false;
 }
@@ -483,7 +585,7 @@ function confirmRun(ids, label, go) {
   d = document.createElement('div'); d.className = 'u-confirm';
   const adm = list.filter(i => i.admin && !state.admin).length, reb = list.some(i => i.reboot);
   d.innerHTML = `<div class="u-cbox pan" role="dialog" aria-modal="true"><h3>${esc(label)}</h3>
-    <p class="muted">${t('{n} updates will be installed, one after another. Open programs may close while they install and Windows may ask for permission on some of them.', { n: list.length })}${reb ? ' ' + t('Some need a restart at the end.') : ''}${adm ? ' ' + t('{n} need admin mode.', { n: adm }) : ''}</p>
+    <p class="muted">${t('{n} updates will be installed, up to three at a time. Open programs may close while they install and Windows may ask for permission on some of them.', { n: list.length })}${reb ? ' ' + t('Some need a restart at the end.') : ''}${adm ? ' ' + t('{n} need admin mode.', { n: adm }) : ''}</p>
     <div class="u-clist">${list.slice(0, 8).map(i => `<div>${tile(i)}<span>${esc(i.name)}</span>${vers(i)}</div>`).join('')}${list.length > 8 ? `<div class="faint">${t('and {n} more', { n: list.length - 8 })}</div>` : ''}</div>
     <div class="u-cbtns"><button class="btn ghost" data-cno>${t('Not now')}</button><button class="btn pri" data-cyes>${ic('download')}${t('Update')}</button></div></div>`;
   v.appendChild(d);
@@ -496,19 +598,20 @@ function confirmRun(ids, label, go) {
   addEventListener('keydown', key, true); d._off = () => removeEventListener('keydown', key, true);
   d.addEventListener('click', e => { if (e.target === d || e.target.closest('[data-cno]')) close(); if (e.target.closest('[data-cyes]') && close()) go(); });
 }
-function updateAll() { const ids = pending().filter(i => !i.optional).map(i => i.id); if (!ids.length) { SH.toast(t('Everything is up to date.')); return; } confirmRun(ids, t('Update all'), () => { goOverview(); enqueue(ids); }); }
+/* what is already in the queue is not asked about (nor counted) again: everything pending is queued, the queue shows */
+function updateAll() { const all = pending().filter(i => !i.optional), ids = all.filter(i => !inQueue(i)).map(i => i.id); if (!ids.length) { if (all.length) goOverview(); else SH.toast(t('Everything is up to date.')); return; } confirmRun(ids, t('Update all'), () => { goOverview(); enqueue(ids); }); }
 function goOverview() { if (ctxRef) ctxRef.setTab('overview'); }
 
 /* ---------------- shared pieces ---------------- */
 function itemRow(it, o = {}) {
-  const done = it.done; const queued = Q.list.some(q => q.it === it && ['queued', 'down', 'inst'].includes(q.st));
+  const done = it.done; const queued = inQueue(it);
   const notes = it.notes && it.notes.length ? it.notes : null;
   return `<div class="u-row${done ? ' is-done' : ''}" data-item="${esc(it.id)}">
     ${o.check !== false ? `<button class="check${S.sel.has(it.id) ? ' on' : ''}" data-sel="${esc(it.id)}" aria-label="${t('Select {name}', { name: esc(dn(it.name)) })}">${ic('check')}</button>` : ''}
     ${tile(it)}
     <button class="u-name" data-notes="${esc(it.id)}" title="${esc(t('See the release notes'))}"><b>${esc(dn(it.name))}</b><span>${[esc(it.pub || ''), it.kb ? esc(it.kb) : '', it.reboot ? t('needs a restart') : ''].filter(Boolean).join(', ')}</span></button>
     ${vers(it)}<span class="u-size">${mb(it.mb)}</span>
-    <span class="u-act">${done ? `<span class="chip ok">${ic('check')}${t('Updated')}</span>` : queued ? `<button class="btn sm sec" disabled><span class="u-spin"></span>${t('Queued')}</button>` : `<button class="btn sm sec" data-one="${esc(it.id)}">${t('Update')}</button>`}${!done && o.menu !== false && it.kind !== 'wu' ? `<button class="iconbtn u-more" data-menu="${esc(it.id)}" aria-label="${esc(t('More options'))}">${ic('dots')}</button>` : ''}</span>
+    <span class="u-act">${done ? `<span class="chip ok">${ic('check')}${t('Updated')}</span>` : queued ? `<button class="btn sm sec" disabled data-queued><span class="u-spin"></span>${t('Queued')}</button>` : `<button class="btn sm sec" data-one="${esc(it.id)}">${t('Update')}</button>`}${!done && o.menu !== false && it.kind !== 'wu' ? `<button class="iconbtn u-more" data-menu="${esc(it.id)}" aria-label="${esc(t('More options'))}">${ic('dots')}</button>` : ''}</span>
     <div class="u-notes"><div>${notes ? `<ul>${notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : `<ul class="u-nload"><li>${REAL && it.kind === 'winget' ? t('Looking for the release notes…') : t('No release notes from the publisher.')}</li></ul>`}</div></div>
   </div>`;
 }
@@ -726,7 +829,7 @@ function refreshAppsFilter(animate) {
   if (animate) $$('.u-row, .empty', list).slice(0, 14).forEach((r, i) => anim(r, [{ opacity: 0, transform: 'translate3d(0,10px,0)' }, { opacity: 1, transform: 'none' }], { d: 380, delay: i * 28, e: EASE.spring }));
   const pend = pendingIn('apps'); const cnt = $('.u-apend', el);
   if (cnt && +(cnt.dataset.v || 0) !== pend.length) SH.countUp(cnt, pend.length, 600);
-  const sz = $('.u-asz', el); if (sz) sz.textContent = pend.length ? t('They install silently, one after another. Windows may ask for permission on some.') : t('Everything winget knows about is up to date.');
+  const sz = $('.u-asz', el); if (sz) sz.textContent = pend.length ? t('They install silently, up to three at a time. Windows may ask for permission on some.') : t('Everything winget knows about is up to date.');
   const ac = $('.u-acount', el); if (ac) { const nOpt = apps.filter(i => i.optional).length; ac.textContent = nOpt && appsFilter === 'all' ? (apps.length === 1 ? t('{n} app, {m} optional', { n: 1, m: nOpt }) : t('{n} apps, {m} optional', { n: apps.length, m: nOpt })) : apps.length === 1 ? t('{n} app', { n: 1 }) : t('{n} apps', { n: apps.length }); }
   updateSelBars();
 }
@@ -1053,7 +1156,7 @@ function bindCommon(el) {
     if (queueClicks(e)) return;
     if (e.target.closest('[data-all]')) { updateAll(); return; }
     const one = e.target.closest('[data-one]'); if (one) { if (enqueue([one.dataset.one])) { one.disabled = true; one.innerHTML = `<span class="u-spin"></span>${t('Queued')}`; SH.toast(t('{name} added to the queue.', { name: S.byId[one.dataset.one].name }), { action: { label: t('See the queue'), run: goOverview }, group: 'upd-add' }); } return; }
-    const grp = e.target.closest('[data-grp]'); if (grp) { const ids = pendingIn(grp.dataset.grp).map(i => i.id); if (!ids.length) { SH.toast(t('That group is already up to date.')); return; } confirmRun(ids, CATS[grp.dataset.grp].u, () => { enqueue(ids); goOverview(); }); return; }
+    const grp = e.target.closest('[data-grp]'); if (grp) { const all = pendingIn(grp.dataset.grp), ids = all.filter(i => !inQueue(i)).map(i => i.id); if (!ids.length) { if (all.length) goOverview(); else SH.toast(t('That group is already up to date.')); return; } confirmRun(ids, CATS[grp.dataset.grp].u, () => { enqueue(ids); goOverview(); }); return; }
     const ga = e.target.closest('[data-gall]'); if (ga) { toggleGroup(ga); return; }
     const sel = e.target.closest('[data-sel]'); if (sel) { toggleSel(sel.dataset.sel, sel); return; }
     if (e.target.closest('[data-selclear]')) { [...S.sel].forEach(id => toggleSel(id)); return; }
@@ -1080,7 +1183,9 @@ SH.module({
       const all = e.target.closest('[data-allh]');
       if (all) {
         if (all.disabled) return;
-        if (!S.scanned || S.appsScanning) {        // never checked, or a search still running: (look and) wait for it, visibly
+        /* never checked, a search still running, or results kept from an earlier session (what was updated since then
+           would fail with "There's no newer version"): (look and) wait for it, visibly */
+        if (!S.scanned || S.appsScanning || S.fromCache.apps) {
           const html = all.innerHTML; all.disabled = true; all.innerHTML = `<span class="u-spin"></span>${t('Looking for updates…')}`;
           try { await scanApps(false, 'user'); } finally { all.disabled = false; all.innerHTML = html; }
         }

@@ -165,7 +165,7 @@ const PROGRAMS = RAW.split('\n').map((l, i) => {
 const ENGINE_TEXT = { '32-bit': T('32-bit'), '64-bit': T('64-bit'), 'Current user': T('Current user'), 'Built into the program': T('Built into the program') };
 const totalGB = () => PROGRAMS.reduce((a, p) => a + p.mb, 0) / 1024;
 /* short date in the interface language; Chinese and Japanese use the compact numeric form (2026/10/31) so it fits the columns */
-const DATE_OPTS = SH.i18n && (SH.i18n.lang === 'zh' || SH.i18n.lang === 'ja') ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' };
+const DATE_OPTS = SH.i18n && (SH.i18n.lang === 'zh' || SH.i18n.lang === 'ja' || SH.i18n.lang === 'ru') ? { year: 'numeric', month: 'numeric', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' };
 const fmtDate = d => d ? d.toLocaleDateString((SH.i18n && SH.i18n.locale) || 'en-US', DATE_OPTS) : '—';
 const fmtMB = mb => !mb ? '—' : mb >= 1024 ? `${fmt1(mb / 1024)} GB` : `${Math.max(1, Math.round(mb))} MB`;
 const NOW = () => (REAL() ? new Date() : TODAY);
@@ -311,17 +311,23 @@ const API = {
     history.unshift({ type: 'uninstall', title: T('{name} uninstalled', { name: s.prog }), sub: parts([SMODE[mode], PL(items.length, '{n} leftover to the quarantine', '{n} leftovers to the quarantine')]), date: new Date(TODAY) });
     return s;
   },
+  /* the engine's answer ({ ok, failed, errors }) in the app; what could not be put back stays in the quarantine and
+     is said, never "put back in place" for it */
   async restore(session, item, onProgress) {
+    let r = null;
     if (REAL()) {
-      const r = await SH.job('remover', 'quarantine_restore', [session.id, item ? [item.idx] : null], { sound: 'task', onProgress: m => { if (onProgress) onProgress(m); } });
-      if (r && r.failed) SH.toast(PL(r.failed, 'Could not restore {n} item: {error}', 'Could not restore {n} items: {error}', { error: (r.errors || [])[0] || '' }), { ms: 6000, kind: 'error' });
-      if (r && r.needs_reboot) SH.toast(T('Some services or rules are fully restored after a restart.'), { ms: 5000, kind: 'warning' });
-      SH.logActivity(item ? T('Restored an item from the quarantine') : T('{name}: put back in place', { name: session.prog }), { ic: 'restore', go: 'remover', tab: 'quarantine' });
+      r = await SH.job('remover', 'quarantine_restore', [session.id, item ? [item.idx] : null], { sound: 'task', onProgress: m => { if (onProgress) onProgress(m); } }) || {};
+      if (r.failed) SH.toast(PL(r.failed, 'Could not restore {n} item: {error}', 'Could not restore {n} items: {error}', { error: (r.errors || [])[0] || '' }), { ms: 6000, kind: 'error' });
+      if (r.needs_reboot) SH.toast(T('Some services or rules are fully restored after a restart.'), { ms: 5000, kind: 'warning' });
+      if (r.ok) SH.logActivity(item ? T('Restored an item from the quarantine') : T('{name}: put back in place', { name: session.prog }), { ic: 'restore', go: 'remover', tab: 'quarantine' });
       ensureReal(true).then(refresh).catch(() => {});
+      if (!r.ok) return r;          // nothing came back: the session stays as it is
+      if (r.failed) return r;       // some came back: the list is read again from the engine (the refresh above)
     } else await wait(350);
     if (item) { session.items = session.items.filter(x => x !== item); history.unshift({ type: 'restore', title: T('Restored: {name}', { name: item.path.split('\\').pop() }), sub: T('From {name}', { name: session.prog }), date: new Date(TODAY) }); }
     else { history.unshift({ type: 'restore', title: T('{name}: everything restored', { name: session.prog }), sub: PL(session.items.length, '{n} item put back in place', '{n} items put back in place'), date: new Date(TODAY) }); session.items = []; if (session.progs) session.progs.forEach(p => PROGRAMS.push(p)); }
     if (!session.items.length) sessions.splice(sessions.indexOf(session), 1);
+    return r;
   },
 };
 
@@ -428,8 +434,11 @@ function openFlow(progs, opts = {}) {
     setFoot(`<span class="t">${one && one.silent ? T('This program supports <b>silent uninstall</b>.') : T('A restore point is created before anything is touched.')}</span><button class="btn ghost" data-x>${T('Cancel')}</button><button class="btn pri lg" id="rfGo">${T('Start')}</button>`);
     let armed = 0;
     $('#rfGo', f).onclick = e => {
-      if (mode === 'forced' && !SH.requireAdmin(T('for forced uninstall: it deletes system files.'))) return;
-      if (REAL() && mode === 'forced' && !armed) {  /* the irreversible needs a second click */
+      /* a Store app has no uninstaller to skip: forced removes its package like the other modes (the engine), so it
+         needs neither administrator mode nor the second click that warns there is no official uninstaller */
+      const blind = mode === 'forced' && !progs.every(p => p.store);
+      if (blind && !SH.requireAdmin(T('for forced uninstall: it deletes system files.'))) return;
+      if (REAL() && blind && !armed) {  /* the irreversible needs a second click */
         const b = e.currentTarget; armed = setTimeout(() => { armed = 0; b.textContent = T('Start'); }, 4000);
         b.innerHTML = `${ic('alert')}${T('Click again: no official uninstaller')}`; anim(b, [{ transform: 'scale(.95)' }, { transform: 'none' }], { d: 300, e: EASE.spring }); return;
       }
@@ -503,7 +512,7 @@ function openFlow(progs, opts = {}) {
     if (scanShown) SH.sound('scan_complete');
     act.end({ ok: true, summary: items.length ? T('{name} uninstalled. {n} leftovers to review.', { name: one.name, n: items.length }) : T('{name} uninstalled. Nothing was left behind.', { name: one.name }) });
     if (res.still_registered && mode !== 'forced') SH.toast(T('The program is still registered: maybe you cancelled the uninstaller. Review the leftovers carefully.'), { ms: 6000, kind: 'warning' });
-    SH.logActivity(T('{name} uninstalled', { name: one.name }), { sub: SMODE[mode], ic: 'remover', go: 'remover', tab: 'history' });
+    SH.logActivity(T('{name} uninstalled', { name: one.name }), { sub: SMODE[mode], ic: 'remover', go: 'remover', tab: 'history', x: { k: 'rm', n: 1 } });
     await wait(400); if (!closed) stepReview();
   }
   const ckRow = (id, icon, title, sub) => `<div class="ck" data-c="${id}"><span class="st">${ic(icon)}</span><div><b>${esc(title)}</b><span class="s">${esc(sub)}</span></div><span class="n"></span></div>`;
@@ -545,10 +554,11 @@ function openFlow(progs, opts = {}) {
     if (closed) return; busy = false; stepReview();
   }
   /* 5. review */
+  const CONF_TIP = T('How sure StellarHub is that this belongs to the program, from 0 to 100.');
   function stepReview() {
     const dir = setStep(4);
     const groups = Object.keys(TYPES).map(t => [t, items.filter(l => l.type === t)]).filter(g => g[1].length);
-    swap(body, items.length ? `<div class="rv-groups">${groups.map(([t, list]) => `<div class="rg" data-g="${t}"><h5>${list.some(l => !l.blocked) ? ALLCHK(`data-gall="${t}"`, T('Select all: {group}', { group: TYPES[t][0] })) : ''}${ic(TYPES[t][1])}${TYPES[t][0]} <span class="faint">${list.length}</span></h5>${list.sort((a, b) => (a.blocked - b.blocked) || (b.conf - a.conf)).map(l => `<button class="lo${l.blocked ? ' blk' : ''}" data-l="${esc(l.id)}"${l.blocked ? ' aria-disabled="true"' : ''}>${l.blocked ? `<span class="check lock">${ic('lock')}</span>` : CHK(sel.has(l.id))}<span class="p"><b>${esc(l.path)}</b><span>${esc(l.why)}${progs.length > 1 ? `. ${T('From {name}', { name: esc(l.prog) })}` : ''}</span></span><span class="conf" style="--c:${confColor(l.conf)}"><span class="bar"><span style="transform:scaleX(0)" data-v="${l.conf / 100}"></span></span><b>${l.conf}</b></span><span class="sz">${l.mb ? fmtMB(l.mb) : ''}</span></button>`).join('')}</div>`).join('')}</div>`
+    swap(body, items.length ? `<div class="rv-groups"><div class="rv-head" aria-hidden="true"><span></span><span>${T('Location')}</span><span title="${CONF_TIP}">${T('Confidence')}</span><span>${T('Size')}</span></div>${groups.map(([t, list]) => `<div class="rg" data-g="${t}"><h5>${list.some(l => !l.blocked) ? ALLCHK(`data-gall="${t}"`, T('Select all: {group}', { group: TYPES[t][0] })) : ''}${ic(TYPES[t][1])}${TYPES[t][0]} <span class="faint">${list.length}</span></h5>${list.sort((a, b) => (a.blocked - b.blocked) || (b.conf - a.conf)).map(l => `<button class="lo${l.blocked ? ' blk' : ''}" data-l="${esc(l.id)}"${l.blocked ? ' aria-disabled="true"' : ''}>${l.blocked ? `<span class="check lock">${ic('lock')}</span>` : CHK(sel.has(l.id))}<span class="p"><b>${esc(l.path)}</b><span>${esc(l.why)}${progs.length > 1 ? `. ${T('From {name}', { name: esc(l.prog) })}` : ''}</span></span><span class="conf" style="--c:${confColor(l.conf)}" title="${CONF_TIP}"><span class="bar"><span style="transform:scaleX(0)" data-v="${l.conf / 100}"></span></span><b>${l.conf}</b></span><span class="sz">${l.mb ? fmtMB(l.mb) : ''}</span></button>`).join('')}</div>`).join('')}</div>`
       : SH.emptyState({ art: 'ok', small: true, title: T('Nothing left'), text: T('The uninstaller removed everything. No cleanup needed.') }), dir, () => {
       stagger($$('.rg', body), 40, 50); syncGroups();
       setTimeout(() => $$('.conf .bar>span', body).forEach((b, i) => anim(b, [{ transform: 'scaleX(0)' }, { transform: `scaleX(${b.dataset.v})` }], { d: 700, delay: i * 18 })), 120);
@@ -655,7 +665,12 @@ function renderPrograms(el, ctx) {
   }));
   let qt = 0; $('#rpQ', el).addEventListener('input', e => { q = e.target.value.trim(); clearTimeout(qt); qt = setTimeout(() => { apply(false); }, 110); });
   wireSeg($('.seg', el), v => { filt = v; apply(false); });
-  list.addEventListener('click', e => { const r = e.target.closest('.pr'); if (r) select(PROGRAMS.find(p => p.id === r.dataset.p), r); });
+  list.addEventListener('click', e => {
+    const r = e.target.closest('.pr'); if (!r) return; const p = PROGRAMS.find(x => x.id === r.dataset.p);
+    /* a click on the selected program closes it (back to the summary); the second click of a double-click is not one */
+    if (p && p === selected && e.detail < 2) { r.classList.remove('sel'); showSummary(); return; }
+    if (p !== selected) select(p, r);
+  });
   list.addEventListener('dblclick', e => { const r = e.target.closest('.pr'); if (r) openFlow([PROGRAMS.find(p => p.id === r.dataset.p)]); });
   const det = $('#rpDetail', el);
   function summary() {
@@ -716,6 +731,8 @@ function renderBatch(el) {
       <div class="list" id="rbQueue">${QUEUE_EMPTY}</div>
       <div class="rd-acts"><button class="btn pri lg" id="rbGo" disabled>${ic('remover')}${T('Uninstall')}</button></div></div>`;
   const list = $('#rbList', el), queue = $('#rbQueue', el); const sel = new Set(); let mode = 'silent', running = false, q = '';
+  /* finished: the batch ran and its leftovers wait for review (Review replaced Uninstall); the queue keeps its results */
+  let finished = false;
   const avail = () => PROGRAMS.filter(p => !p.prot);
   function build() {
     list.innerHTML = avail().map(p => `<button class="pr rv-cols" data-p="${p.id}">${CHK(sel.has(p.id))}<span class="nm">${pi(p)}<span style="min-width:0"><b>${esc(p.name)}</b><span>${esc(p.pub)}</span></span></span><span class="c sz">${fmtMB(p.mb)}</span><span class="c">${fmtDate(p.date)}</span></button>`).join('');
@@ -731,7 +748,7 @@ function renderBatch(el) {
   function syncAll() { const ids = shown(); setTri($('#rbAll', el), ids.filter(id => sel.has(id)).length, ids.length); }
   $('#rbAll', el).addEventListener('keydown', triKeys);
   $('#rbAll', el).addEventListener('click', e => {
-    if (running) return; const ids = shown(); if (!ids.length) return; const all = ids.every(id => sel.has(id));
+    if (running || finished) return; const ids = shown(); if (!ids.length) return; const all = ids.every(id => sel.has(id));
     ids.forEach(id => { if (all) sel.delete(id); else sel.add(id); const c = $(`.pr[data-p="${id}"] .check`, list); if (c) c.classList.toggle('on', sel.has(id)); });
     anim(e.currentTarget, [{ transform: 'scale(.75)' }, { transform: 'none' }], { d: 320, e: EASE.spring }); drawQueue();
   });
@@ -748,7 +765,7 @@ function renderBatch(el) {
       ps.forEach(p => { if (!$(`.qi[data-p="${p.id}"]`, queue)) { queue.insertAdjacentHTML('beforeend', `<div class="qi" data-p="${p.id}">${pi(p)}<span class="rt"><b>${esc(p.name)}</b><span>${p.silent ? T('Silent') : TC('Normal')}, ${fmtMB(p.mb)}</span></span><span class="chip">${TC('Queued')}</span><span class="fill"></span></div>`); const n = queue.lastElementChild; anim(n, [{ opacity: 0, transform: 'translate3d(20px,0,0) scale(.96)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring }); } });
     });
   }
-  list.addEventListener('click', e => { if (running) return; const r = e.target.closest('.pr'); if (!r) return; const id = r.dataset.p; sel.has(id) ? sel.delete(id) : sel.add(id); const c = $('.check', r); c.classList.toggle('on', sel.has(id)); anim(c, [{ transform: 'scale(.75)' }, { transform: 'none' }], { d: 320, e: EASE.spring }); drawQueue(); });
+  list.addEventListener('click', e => { if (running || finished) return; const r = e.target.closest('.pr'); if (!r) return; const id = r.dataset.p; sel.has(id) ? sel.delete(id) : sel.add(id); const c = $('.check', r); c.classList.toggle('on', sel.has(id)); anim(c, [{ transform: 'scale(.75)' }, { transform: 'none' }], { d: 320, e: EASE.spring }); drawQueue(); });
   $('#rbGo', el).addEventListener('click', async () => {
     const ps = [...sel].map(id => PROGRAMS.find(p => p.id === id)).filter(Boolean); if (!ps.length || running) return;
     SH.sound('delete');  /* the batch uninstall is confirmed */
@@ -780,13 +797,18 @@ function renderBatch(el) {
           if (d.status === 'running') setChip(p, T('Uninstalling'), 'acc', .6);
           else setChip(p, d.status === 'done' ? T('Done') : d.status === 'warn' ? T('With warnings') : T('Failed'), d.status === 'error' ? 'bad' : d.status === 'warn' ? 'warn' : 'ok', 1);
         } });
-        (r.results || []).forEach(x => { const p = byEid.get(x.program.id); if (x.scan) all = all.concat(x.scan.items.map(mapItem(x.scan.key, p ? p.name : x.program.name))); if (p && !x.error) setChip(p, PL(x.scan ? x.scan.items.length : 0, '{n} leftover', '{n} leftovers'), 'ok'); if (p && x.error) setChip(p, x.error.slice(0, 40), 'bad'); });
-        SH.logActivity(T('{n} programs uninstalled in a batch', { n: ps.length }), { ic: 'remover', go: 'remover', tab: 'history' });
+        /* an uninstaller that failed or was cancelled keeps its warning (the program is still there), not a green count */
+        let still = false;
+        (r.results || []).forEach(x => { const p = byEid.get(x.program.id); if (x.scan) all = all.concat(x.scan.items.map(mapItem(x.scan.key, p ? p.name : x.program.name)));
+          const warn = x.uninstall && x.uninstall.ok === false; if (warn && x.uninstall.still_registered) still = true;
+          if (p && !x.error) setChip(p, warn ? T('With warnings') : PL(x.scan ? x.scan.items.length : 0, '{n} leftover', '{n} leftovers'), warn ? 'warn' : 'ok'); if (p && x.error) setChip(p, x.error.slice(0, 40), 'bad'); });
+        if (still) SH.toast(T('The program is still registered: maybe you cancelled the uninstaller. Review the leftovers carefully.'), { ms: 6000, kind: 'warning' });
+        SH.logActivity(T('{n} programs uninstalled in a batch', { n: ps.length }), { ic: 'remover', go: 'remover', tab: 'history', x: { k: 'rm', n: ps.length } });
       } catch (e) { SH.toast(jobErr(e), { kind: 'error' }); } finally { rpStop(); }
       running = false;
       const done = document.createElement('div'); done.className = 'rd-acts'; done.style.marginTop = '8px';
       done.innerHTML = `<button class="btn sec lg" id="rbReview">${ic('eye')}${PL(all.length, 'Review {n} leftover', 'Review {n} leftovers')}</button>`;
-      $('#rbGo', el).parentElement.replaceWith(done); anim(done, [{ opacity: 0, transform: 'translate3d(0,8px,0)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring });
+      finished = true; $('#rbGo', el).parentElement.replaceWith(done); anim(done, [{ opacity: 0, transform: 'translate3d(0,8px,0)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring });
       $('#rbReview', el).addEventListener('click', () => openFlow(ps, { startAt: 'review', items: all, mode: mode === 'silent' ? 'silent' : 'normal', onDone: () => { sel.clear(); renderBatch(el); } }));
       ensureReal(true).then(refresh);
       return;
@@ -803,12 +825,15 @@ function renderBatch(el) {
     running = false;
     const done = document.createElement('div'); done.className = 'rd-acts'; done.style.marginTop = '8px';
     done.innerHTML = `<button class="btn sec lg" id="rbReview">${ic('eye')}${PL(all.length, 'Review {n} leftover', 'Review {n} leftovers')}</button>`;
-    $('#rbGo', el).parentElement.replaceWith(done); anim(done, [{ opacity: 0, transform: 'translate3d(0,8px,0)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring });
+    finished = true; $('#rbGo', el).parentElement.replaceWith(done); anim(done, [{ opacity: 0, transform: 'translate3d(0,8px,0)' }, { opacity: 1, transform: 'none' }], { d: 420, e: EASE.spring });
     $('#rbReview', el).addEventListener('click', () => openFlow(ps, { startAt: 'review', items: all, mode: mode === 'silent' ? 'silent' : 'normal', onDone: () => { sel.clear(); renderBatch(el); } }));
   });
   if (REAL()) { list.innerHTML = `<div class="empty"><b>${T('Reading programs…')}</b></div>`; ensureReal().then(() => { build(); drawQueue(); }).catch(e => { list.innerHTML = SH.emptyState({ art: 'error', small: true, title: T('Could not read the list'), text: esc(jobErr(e)) }); }); }
   else { build(); drawQueue(); }
-  refreshers.add(() => { if (!running && el.isConnected) { const keep = [...sel].filter(id => PROGRAMS.some(p => p.id === id)); sel.clear(); keep.forEach(id => sel.add(id)); build(); drawQueue(); } });
+  /* the tab is drawn again after a batch (onDone): this one's list is gone then, and so is its refresher (the old one
+     wrote its empty queue's count and a disabled Uninstall over the new view's, even while a new batch ran) */
+  const rf = () => { if (!list.isConnected) { refreshers.delete(rf); return; } if (!running) { const keep = [...sel].filter(id => PROGRAMS.some(p => p.id === id)); sel.clear(); keep.forEach(id => sel.add(id)); build(); if (!finished) drawQueue(); } };
+  refreshers.add(rf);
 }
 
 /* ================= Watched install ================= */
@@ -962,11 +987,14 @@ function renderQuarantine(el) {
       SH.sound('undo');  /* putting it back from the quarantine */
       const html = a.innerHTML; busyBtn(a, T('Restoring…'));
       $$('[data-a]', qs).forEach(x => { if (x !== a) x.disabled = true; });   // one restore per uninstall at a time
-      let ok = false;
+      let ok = false, r = null;
       try {
-        if (a.dataset.a === 'all') await API.restore(s, null, onProg(a));
-        else { const row = a.closest('.qit'); await API.restore(s, s.items.find(l => l.id === row.dataset.l), onProg(a)); }
-        ok = true;
+        if (a.dataset.a === 'all') r = await API.restore(s, null, onProg(a));
+        else { const row = a.closest('.qit'); r = await API.restore(s, s.items.find(l => l.id === row.dataset.l), onProg(a)); }
+        /* the engine's answer: nothing put back (it said why) leaves the row as it was; a part of it, the list is
+           read again from the engine and shows what stayed */
+        ok = !r || r.ok > 0;
+        if (ok && r && r.failed) return;
       } catch (err) { SH.toast(jobErr(err), { ms: 6000, kind: 'error' }); }
       finally { if (a.isConnected && !ok) { a.disabled = false; a.classList.remove('rv-busy'); a.innerHTML = html; a.title = ''; } $$('[data-a]', qs).forEach(x => { if (x !== a) x.disabled = false; }); }
       if (!ok) return;
@@ -1005,7 +1033,10 @@ async function loadRealSessions() {
   sessions.splice(0, sessions.length, ...list.map(s => {
     const name = s.program || T('Unnamed');
     return { id: s.id, prog: name, pub: s.publisher || '', h: hueOf(name), ini: iniOf(name), date: s.created ? new Date(s.created * 1000) : null,
-      mode: s.mode === 'quarantine' ? 'quarantine' : 'delete', restorable: s.restorable, pending: s.pendingRestart || 0,
+      mode: s.mode === 'quarantine' ? 'quarantine' : 'delete', restorable: s.restorable,
+      /* still waiting for the restart that moves its files in (waitingRestart is read from the disk each time);
+         pendingRestart only counts the items that once needed one, and stays after the restart */
+      pending: s.waitingRestart ? (s.pendingRestart || 1) : 0,
       items: (s.items || []).filter(i => i.status === 'done').map(i => ({ id: 'q' + i.idx, idx: i.idx, type: typeOf({ kind: i.kind, target: i.target || i.display }), path: i.display, mb: (i.size || 0) / 1048576, restorable: i.restorable !== false })) };
   }).filter(s => s.items.length));
 }

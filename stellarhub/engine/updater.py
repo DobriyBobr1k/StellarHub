@@ -20,8 +20,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ..i18n import tr
 from .ps import ps_json, gather, NO_WINDOW, kill_tree, run as _run, ToolError
+from .wingetfail import WINGET_CODES, WINGET_REBOOT_OK, describe, hexcode, parse_output, open_log, close_held  # noqa: F401
 
-EXPORTS = {"status", "notes", "pin", "unpin", "set_pause", "store_auto", "set_store_auto", "icon_for"}
+EXPORTS = {"status", "notes", "pin", "unpin", "set_pause", "store_auto", "set_store_auto", "icon_for", "open_log",
+           "close_held"}
 JOBS = {"scan_apps", "scan_windows", "scan_dev", "install"}
 
 # ---------------------------------------------------------------- helpers
@@ -227,12 +229,13 @@ _ID_LIKE = re.compile(r"^(ARP\\|MSIX\\|[0-9A-Z]{12}$|\S+\.\S+)", re.I)
 
 # column headers in the languages winget prints them in (it follows the Windows display language)
 _HEADERS = {
-    "name": {"name", "nombre", "nom", "nome", "名称", "名稱", "名前", "이름"},
-    "id": {"id", "identificador", "identifiant", "identificatore", "kennung", "標識碼"},
-    "version": {"version", "versión", "versão", "versione", "版本", "バージョン", "버전"},
+    "name": {"name", "nombre", "nom", "nome", "名称", "名稱", "名前", "이름", "имя"},
+    "id": {"id", "identificador", "identifiant", "identificatore", "kennung", "標識碼", "ид"},
+    "version": {"version", "versión", "versão", "versione", "版本", "バージョン", "버전", "версия"},
     "available": {"available", "disponible", "disponível", "disponibile", "verfügbar", "可用", "利用可能", "사용 가능", "доступно"},
     "source": {"source", "origen", "fuente", "fonte", "origine", "quelle", "源", "ソース", "원본", "источник"},
-    "match": {"match", "coincidencia", "correspondance", "corrispondenza", "correspondência", "übereinstimmung", "匹配"},
+    "match": {"match", "coincidencia", "correspondance", "corrispondenza", "correspondência", "übereinstimmung", "匹配",
+              "совпадение"},
 }
 
 
@@ -349,13 +352,27 @@ def _pins():
     return {r["id"]: r.get("version", "") for r in parse_table(out)}
 
 
+_BAD_ARGS = 0x8A150002  # APPINSTALLER_CLI_ERROR_INVALID_CL_ARGUMENTS: an argument this winget does not know
+
+
+def _upgrade_list(job):
+    """winget upgrade with the pinned packages too: it leaves them out by default, so an app the user kept on its
+    version ("Stay on") vanished from Ignored and pinned at the next check and nothing could unpin it. They stay out
+    of the pending count and Update all (the page and Scheduled Tasks skip pinned items). A winget older than 1.5,
+    which has no --include-pinned, is asked again without it."""
+    r = _winget_ex(["upgrade", "--include-unknown", "--include-pinned"], 240, job)
+    if r and ((r[0] or 0) & 0xFFFFFFFF) == _BAD_ARGS:
+        r = _winget_ex(["upgrade", "--include-unknown"], 240, job)
+    return r
+
+
 def scan_apps(job):
     """Read-only: what winget can update and what is installed outside winget."""
     if not _exe("winget"):
         return {"winget": False}
     job.progress(.05, tr("Asking winget what's new…"))
     pool = ThreadPoolExecutor(4)
-    f_up = pool.submit(_winget_ex, ["upgrade", "--include-unknown"], 240, job)
+    f_up = pool.submit(_upgrade_list, job)
     f_ls = pool.submit(lambda: parse_table(_winget(["list"], timeout=240, job=job) or ""))
     f_pin = pool.submit(_pins)
     f_prog = pool.submit(_programs)
@@ -457,14 +474,14 @@ def notes(wid):
     out = _winget(["show", "--id", wid, "--exact"], timeout=60) or ""
     lines, take, url = [], False, ""
     for ln in out.splitlines():
-        # field names in English and Spanish (winget follows the Windows language)
-        if re.match(r"^\s*(Release Notes|Notas de la versión)\s*:", ln, re.I):
+        # field names in English, Spanish and Russian (winget follows the Windows language)
+        if re.match(r"^\s*(Release Notes|Notas de la versión|Заметки о выпуске)\s*:", ln, re.I):
             take = True
             rest = ln.split(":", 1)[1].strip()
             if rest:
                 lines.append(rest)
             continue
-        m = re.match(r"^\s*(Release Notes Url|Dirección URL de las notas de la versión)\s*:\s*(\S+)", ln, re.I)
+        m = re.match(r"^\s*(Release Notes Url|Dirección URL de las notas de la versión|URL-адрес заметок о выпуске)\s*:\s*(\S+)", ln, re.I)
         if m:
             url = m.group(2)
             take = False
@@ -520,7 +537,7 @@ def defender_running(mode):
     ("ejecución normal", "Modo pasivo", "No se está ejecutando"...): any mode counts except a passive or not running
     one, in the languages StellarHub speaks (a Spanish "Modo pasivo" used to count as on: only English was checked)."""
     low = str(mode or "").strip().lower()
-    return bool(low) and not re.search(r"pass?i[vf]|\bnot?\b|\bnon\b|\bpas\b|nicht|未|停止|無効|关闭", low)
+    return bool(low) and not re.search(r"pass?i[vf]|\bnot?\b|\bnon\b|\bpas\b|nicht|未|停止|無効|关闭|пассив|\bне\b|отключ|останов", low)
 
 
 def _pretty_title(t):
@@ -531,11 +548,12 @@ def _pretty_title(t):
 def _wu_cat(u):
     cats = " ".join(u.get("cats") or []).lower()
     t = (u.get("title") or "").lower()
-    # category and title words in English and Spanish (Windows Update answers in the system language)
-    if u.get("browse") or "preview" in t or "vista previa" in t:
+    # category and title words in English, Spanish and Russian (Windows Update answers in the system language)
+    if u.get("browse") or "preview" in t or "vista previa" in t or "предварительн" in t:
         return "optional"
     if "security" in cats or "seguridad" in cats or "critical" in cats or "crítica" in cats or "definition" in cats \
-            or "definici" in cats or "malicious" in t or "malintencionado" in t or u.get("sev"):
+            or "definici" in cats or "malicious" in t or "malintencionado" in t or u.get("sev") \
+            or "безопасност" in cats or "критическ" in cats or "определени" in cats or "вредоносн" in t:
         return "security"
     return "windows"
 
@@ -747,9 +765,20 @@ def download_sizes(line):
     return got * _SIZE[m.group(2)], tot * _SIZE[m.group(4)]
 
 
+_BUSY_TRIES, _BUSY_WAIT = 6, 15
+
+
+def _install_busy(code, out):
+    """Windows was busy with another installation: winget's own code for it (0x8A150102), or the installer's exit code
+    1618 (ERROR_INSTALL_ALREADY_RUNNING) that winget passed on for a package whose manifest does not map it."""
+    return bool(code) and (hexcode(code) == "0x8A150102" or parse_output(out).get("icode") == 1618)
+
+
 def _winget_upgrade(job, it, report):
     exe = _exe("winget")
-    cmd = [exe, "upgrade", "--id", it["wid"], "--exact", "--silent", "--accept-package-agreements",
+    # "Open the installer" (after a failed silent run): the installer shows its own windows and questions
+    cmd = [exe, "upgrade", "--id", it["wid"], "--exact", "--interactive" if it.get("interactive") else "--silent",
+           "--accept-package-agreements",
            "--accept-source-agreements", "--disable-interactivity"]
     if (it.get("source") or "").lower() == "msstore":
         cmd += ["--source", "msstore"]
@@ -771,52 +800,44 @@ def _winget_upgrade(job, it, report):
             report("down", state["p"], mb=state["mb"])
             return
         low = s.lower()
-        # progress words in English and Spanish (winget follows the Windows language)
-        if any(w in low for w in ("starting package install", "iniciando la instalación", "installing", "instalando")):
+        # progress words in English, Spanish and Russian (winget follows the Windows language)
+        if any(w in low for w in ("starting package install", "iniciando la instalación", "installing", "instalando",
+                                  "запуск установки пакета")):
             state["phase"] = "inst"
             report("inst", 1, mb=state["mb"])
         job.log(s)
-    code, out = _stream(cmd, on_text, job=job, timeout=3600)
-    if job.cancelled:
-        return "cancel", tr("Cancelled")
+    # Program Updater runs several of these at once: Windows installs one MSI at a time and refuses the others
+    # ("another installation is running"), so a refused one waits for its turn and runs again
+    for attempt in range(_BUSY_TRIES):
+        if attempt:
+            report("down", 0, mb=state["mb"], wait=False)  # its turn: the row no longer says it is waiting
+        code, out = _stream(cmd, on_text, job=job, timeout=3600)
+        if job.cancelled:
+            return "cancel", tr("Cancelled")
+        if not _install_busy(code, out) or attempt == _BUSY_TRIES - 1:
+            break
+        job.log(f"Another installation is running: trying again in {_BUSY_WAIT} s")
+        state.update(phase="down", p=0.0)
+        report("down", 0, mb=state["mb"], wait=True)  # the row says it waits for the other installation
+        for _ in range(_BUSY_WAIT * 2):
+            if job.cancelled:
+                return "cancel", tr("Cancelled")
+            time.sleep(.5)
     # success text in English and Spanish
     if code == 0 or re.search(r"Successfully installed|Instalado correctamente|se instaló correctamente", out, re.I):
         return "done", None
-    hexc = f"0x{code & 0xFFFFFFFF:08X}" if code is not None else "?"
-    if hexc in WINGET_REBOOT_OK:
+    if hexcode(code) in WINGET_REBOOT_OK:
         return "done", tr("Installed. Restart the PC to finish."), True
-    tail = [ln for ln in out.splitlines() if ln.strip()][-1:] or [""]
-    if hexc in WINGET_CODES:
-        return "fail", tr(WINGET_CODES[hexc])
-    return "fail", tr("The installer returned {code}.", code=hexc) + (" " + tail[0][:120] if tail[0].strip() else "")
+    # why it failed, in plain words; the codes and the installer's log go to the row's Details
+    info = describe(code, out, it.get("name") or "", interactive_ok=(it.get("source") or "").lower() != "msstore")
+    if info.pop("reboot"):
+        return "done", info["msg"], True
+    return "fail", info["text"], False, info
 
 
 # winget return codes, from the official table (English keys; translated with tr() where they are shown):
 # https://github.com/microsoft/winget-cli/blob/master/doc/windows/package-manager/winget/returnCodes.md
-WINGET_REBOOT_OK = {"0x8A150109", "0x8A15010B"}  # installed, a restart finishes it / Windows will restart
-WINGET_CODES = {
-    "0x8A150010": "No installer fits this PC (architecture or Windows version).",
-    "0x8A150011": "The downloaded installer didn't match its expected hash, so it wasn't run.",
-    "0x8A150014": "winget can't find this package anymore.",
-    "0x8A15002B": "There's no newer version to install anymore.",
-    "0x8A15004F": "The available version isn't newer than the installed one.",
-    "0x8A150056": "This installer refuses to run as administrator. Open StellarHub in normal mode to update it.",
-    "0x8A150061": "This version is already installed.",
-    "0x8A150077": "The sign-in was cancelled.",
-    "0x8A150101": "The program is open: close it and try again.",
-    "0x8A150102": "Another installation is running. Try again when it finishes.",
-    "0x8A150103": "Some of its files are in use: close the program and try again.",
-    "0x8A150104": "It needs a component that's missing on this PC.",
-    "0x8A150105": "There isn't enough free disk space.",
-    "0x8A150106": "There isn't enough free memory: close some apps and try again.",
-    "0x8A150107": "It needs an internet connection.",
-    "0x8A150108": "The installer failed. The publisher's support may help.",
-    "0x8A15010A": "Restart the PC, then try again.",
-    "0x8A15010C": "The installation was cancelled.",
-    "0x8A15010D": "Another version of this app is already installed.",
-    "0x8A15010E": "A newer version is already installed.",
-    "0x80073D02": "The app is open: close it and try again.",
-}
+# They live in wingetfail.py with the installer's own codes and the log reading, shared with App Hangar.
 
 
 _WU_INSTALL = r"""
@@ -893,12 +914,19 @@ def install(job, items):
             break
         cur = states[i]
 
-        def report(phase, p, mb=None, cur=cur, i=i):
+        def report(phase, p, mb=None, wait=None, cur=cur, i=i):
+            # a new phase or the start / end of a busy wait is always sent: the 0.1 s throttle dropped them (the
+            # "Waiting for another installation" line never showed, and an installer that prints nothing more kept
+            # saying "Downloading" until it ended)
+            turn = phase != cur["st"] or (wait is not None and bool(wait) != bool(cur.get("wait")))
             cur["st"], cur["p"] = phase, max(0, min(1, p))
+            if wait is not None:  # True while it waits for another installation to finish (st stays "down")
+                cur["wait"] = wait
             if mb:
                 cur["mb"] = mb
             done = sum(1 for s in states if s["st"] in ("done", "fail", "admin", "cancel"))
-            job.progress((done + (cur["p"] * .8 if phase == "down" else .9)) / len(states), it.get("name", ""), cur=i, items=states)
+            job.progress((done + (cur["p"] * .8 if phase == "down" else .9)) / len(states), it.get("name", ""),
+                         force=turn, cur=i, items=states)
         report("down", 0)
         try:
             k = it.get("kind")
@@ -907,6 +935,10 @@ def install(job, items):
         except Exception as e:
             r = ("fail", str(e)[:160])
         cur["st"], cur["msg"] = r[0], r[1]
+        if cur.get("wait"):
+            cur["wait"] = False  # ended (cancelled while waiting, or out of tries)
+        if len(r) > 3 and r[3]:
+            cur["info"] = r[3]   # the codes, the installer's log and what can be done (the row's Details)
         if len(r) > 2 and r[2]:
             reboot = True
         if cur["st"] == "done":

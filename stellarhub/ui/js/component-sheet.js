@@ -5,36 +5,38 @@
 const { $, $$, anim, EASE, ic, esc, fmt1, fmtInt, tickers, state } = SH;
 const T = SH.tele, v = () => T.v, dash = '—';
 const f = (k, fn = x => Math.round(x), suf = '') => T.has(k) ? fn(T.v[k]) + suf : dash;
+const PCT = SH.PCT_SP + '%';  /* a value's % spaced as the language does (SH.fmtPct) */
 const comp = id => SH.PC.components.find(x => x.id === id) || { name: id, title: '', rows: [] };
-const upt = s => { const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h >= 48 ? `${Math.floor(h / 24)} d ${h % 24} h` : `${h} h ${m} min`; };
+/* the same "8 days 11 h" / "2 h 5 min" as Home and Live Monitor, in the interface language (it was always English here) */
+const upt = s => SH.fmtUptime(s);
 const t = SH.t;
 const CFG = {
   cpu: { big: () => [f('cpu'), t('% usage')], chart: { key: 'cpu', max: 100, label: t('Usage over the last minute') },
     stats: () => [[t('Frequency'), f('cpuFreq', fmt1, ' GHz')], [t('Temperature'), T.has('cpuTemp') ? f('cpuTemp', undefined, ' °C') : t('not reported'),
       T.has('cpuTemp') ? (T.v.cpuTempSrc && T.v.cpuTempSrc !== 'acpi' ? t('from {app}', { app: T.v.cpuTempSrc }) : '') : t('Windows does not report the processor temperature on this PC. Open LibreHardwareMonitor, HWiNFO (with shared memory on) or Core Temp and StellarHub will read it from there.')],
-      [t('Processes'), f('procs', fmtInt)], [t('Busy threads'), t('{n} of {total}', { n: (v().threads || []).filter(x => x > .5).length, total: (v().threads || []).length })]],
+      [t('Power draw'), f('cpuPower', fmt1, ' W')], [t('Busy threads'), t('{n} of {total}', { n: (v().threads || []).filter(x => x > .5).length, total: (v().threads || []).length })]],
     actions: [[t('View in Live Monitor'), 'monitor', 'cpu', 'monitor'], [t('What is using it'), 'monitor', 'processes', 'list']] },
   gpu: { big: () => [f('gpu'), t('% usage')], chart: { key: 'gpu', max: 100, label: t('Usage over the last minute') },
     stats: () => [[t('Temperature'), f('gpuTemp', undefined, ' °C')], [t('Power draw'), f('gpuPower', undefined, ' W')], [t('Video memory'), T.has('vram') ? t('{used} of {total} GB', { used: fmt1(v().vram), total: v().vramTotal || '–' }) : dash], [t('Clock'), f('gpuClock', fmt1, ' GHz')]],
     actions: [[t('Check for a new driver'), 'drivers', 'updates', 'drivers'], [t('View in Live Monitor'), 'monitor', 'gpu', 'monitor']] },
   ram: { big: () => [f('ram', fmt1), t('of {n} GB in use', { n: Math.round(v().ramTotal || 0) })], chart: { key: 'ram', max: () => v().ramTotal || 16, label: t('Usage over the last minute') },
-    stats: () => [[t('In use'), T.has('ram') ? Math.round(v().ram / (v().ramTotal || 1) * 100) + '%' : dash], [t('Committed'), f('ramCommit', fmt1, ' GB')], [t('Cached'), f('ramCache', fmt1, ' GB')],
+    stats: () => [[t('In use'), T.has('ram') ? SH.fmtPct(v().ram / (v().ramTotal || 1) * 100) : dash], [t('Committed'), f('ramCommit', fmt1, ' GB')], [t('Cached'), f('ramCache', fmt1, ' GB')],
       [t('Slots'), comp('ram').slots ? t('{n} of {total} used', { n: comp('ram').modules, total: comp('ram').slots }) : dash]],
     actions: [[t('What is using the memory'), 'monitor', 'processes', 'list'], [t('View in Live Monitor'), 'monitor', 'memory', 'monitor']] },
   ssd: { big: () => [T.has('diskTotal') ? Math.round(v().diskTotal - v().diskUsed) : dash, t('GB free of {n} on C:', { n: v().diskTotal || '–' })], chart: { key: 'diskRead', label: t('Reads over the last minute (MB/s)') },
-    stats: () => [[t('Used'), T.has('diskUsed') ? Math.round(v().diskUsed / v().diskTotal * 100) + '%' : dash], [t('Read'), f('diskRead', fmtInt, ' MB/s')], [t('Write'), f('diskWrite', fmtInt, ' MB/s')], [t('Activity'), T.has('diskRead') ? (v().diskRead + v().diskWrite > 50 ? t('high') : t('low')) : dash]],
+    stats: () => [[t('Used'), T.has('diskUsed') ? SH.fmtPct(v().diskUsed / v().diskTotal * 100) : dash], [t('Read'), f('diskRead', fmtInt, ' MB/s')], [t('Write'), f('diskWrite', fmtInt, ' MB/s')], [t('Activity'), T.has('diskRead') ? (v().diskRead + v().diskWrite > 50 ? t('high') : t('low')) : dash]],
     actions: [[t('See what takes up space'), 'storage', 'map', 'storage'], [t('Free up space'), 'optimizer', 'clean', 'broom']] },
   display: { wide: true, actions: [[t('Test the screen'), 'tester', 'screen', 'display'], [t('View graphics'), 'monitor', 'gpu', 'monitor']] },
   /* the battery changes all the time: title and status come from live telemetry, not from the cached PC info */
-  battery: { title: () => T.has('battery') ? (v().charging ? t('{pct}%, charging', { pct: Math.round(v().battery) }) : `${Math.round(v().battery)}%`) : null,
+  battery: { title: () => T.has('battery') ? (v().charging ? t('{pct}%, charging', { pct: Math.round(v().battery) }) : SH.fmtPct(v().battery)) : null,
     liveRows: () => [['Status', v().charging ? SH.tc('battery', 'Plugged in') : SH.tc('battery', 'On battery')]],
     big: () => [f('battery'), v().charging ? t('% and charging') : t('% charge')],
-    stats: () => [[t('Health'), f('batteryHealth', undefined, '%')], [t('Power'), T.has('batteryPower') ? (v().batteryPower > 0 ? '+' : '') + fmt1(v().batteryPower) + ' W' : dash],
+    stats: () => [[t('Health'), f('batteryHealth', undefined, PCT)], [t('Power'), T.has('batteryPower') ? (v().batteryPower > 0 ? '+' : '') + fmt1(v().batteryPower) + ' W' : dash],
       [t('Time left'), T.has('batterySecs') ? upt(v().batterySecs) : (v().charging ? t('plugged in') : dash)], [t('Status'), v().charging ? SH.tc('battery', 'Plugged in') : SH.tc('battery', 'On battery')]],
     meter: () => ({ label: t('Capacity it keeps'), v: (v().batteryHealth || 0) / 100 }),
     actions: [[t('View the battery'), 'monitor', 'battery', 'battery']] },
   wifi: { big: () => [f('down', fmt1), t('Mb/s down')], chart: { key: 'down', label: t('Download over the last minute') },
-    stats: () => [[t('Upload'), f('up', fmt1, ' Mb/s')], [t('Latency'), f('ping', undefined, ' ms')], [t('Wi-Fi signal'), f('wifiSignal', undefined, '%')], [t('Link'), (comp('wifi').rows.find(r => r[0] === 'Link') || [, dash])[1]]],
+    stats: () => [[t('Upload'), f('up', fmt1, ' Mb/s')], [t('Latency'), f('ping', undefined, ' ms')], [t('Wi-Fi signal'), f('wifiSignal', undefined, PCT)], [t('Link'), (comp('wifi').rows.find(r => r[0] === 'Link') || [, dash])[1]]],
     actions: [[t('View the network'), 'monitor', 'network', 'monitor']] },
   audio: { big: () => [String(1 + ((comp('audio').rows[0] || [, ''])[1].split(',').filter(x => x.trim() && x.trim() !== '–').length)), t('audio devices')],
     list: () => [comp('audio').title, ...((comp('audio').rows[0] || [, ''])[1].split(',').map(s => s.trim()).filter(s => s && s !== '–'))].map(n => ['speaker', n, '']),
@@ -48,7 +50,7 @@ const ICON = { sys: 'windows', wifi: 'wifi', ssd: 'ssd' };
 const root = document.createElement('div'); root.className = 'cs-o'; root.innerHTML = '<div class="cs-scrim"></div><div class="cs" role="dialog" aria-modal="true"></div>';
 document.body.appendChild(root);
 const sheet = $('.cs', root), scrim = $('.cs-scrim', root);
-let open = null, origin = null, chart = null, lastTick = performance.now(), thumbTimer = null;
+let open = null, origin = null, chart = null, lastTick = performance.now(), thumbTimer = null, thumbGen = 0;
 let lastPointer = null; addEventListener('pointerdown', e => { lastPointer = e.target; }, true);
 
 /* ---------- displays: a drawing of each one showing what it displays right now ---------- */
@@ -56,9 +58,20 @@ async function displaysHTML() {
   const mons = (comp('display').monitors || []);
   let disp = []; try { disp = await SH.engine('system', 'displays') || []; } catch { disp = []; }
   if (!disp.length) disp = mons.map((m, i) => ({ w: i ? 1920 : 2560, h: i ? 1080 : 1600, hz: 0, primary: !i }));
-  /* matching: the internal one is usually the 16:10 or the non-primary one; otherwise, by order */
+  /* each picture gets the monitor Windows shows on it: the engine names the monitors on every display by their PnP
+     instance id (EnumDisplayDevices), the same id WmiMonitorID gives the names. The two lists come in different
+     orders (issue #29: two external monitors had their names swapped), so the order is only a fallback, for a saved
+     PC sheet from before the ids: the internal one is usually the 16:10 one, the rest in order */
+  const byInst = new Map(mons.filter(m => m.inst).map(m => [String(m.inst).toUpperCase(), m]));
+  const own = d => (d.mons || []).map(x => byInst.get(String(x).toUpperCase())).find(Boolean);
   const internalIdx = disp.findIndex(d => Math.abs(d.w / d.h - 1.6) < .02);
-  const named = disp.map((d, i) => { const m = (i === internalIdx ? mons.find(x => x.internal) : mons.filter(x => !x.internal)[i > internalIdx && internalIdx >= 0 ? i - 1 : i]) || mons[i] || {}; return { ...d, ...m, idx: i }; });
+  const guess = i => (i === internalIdx ? mons.find(x => x.internal) : mons.filter(x => !x.internal)[i > internalIdx && internalIdx >= 0 ? i - 1 : i]) || mons[i] || {};
+  const ided = disp.some(own);
+  /* a display whose monitor has no id (WmiMonitorID sometimes leaves out the laptop panel's) takes one of the monitors
+     no other display claimed: the internal one if it is the 16:10 one, the others in order */
+  const left = mons.filter(m => !disp.some(d => own(d) === m));
+  const rest = i => (i === internalIdx && left.find(x => x.internal)) || left.filter(x => !x.internal).shift() || left[0] || {};
+  const named = disp.map((d, i) => { let m = ided ? own(d) : guess(i); if (!m) { m = rest(i); left.splice(left.indexOf(m), left.indexOf(m) < 0 ? 0 : 1); } return { ...d, ...m, idx: i }; });
   const maxW = Math.max(...named.map(d => d.w));
   return `<div class="cs-screens">${named.map(d => {
     const scale = .55 + .45 * d.w / maxW; const name = [d.vendor, d.name || d.code].filter(Boolean).join(' ') || (d.internal ? t('Laptop screen') : t('Monitor'));
@@ -68,11 +81,14 @@ async function displaysHTML() {
       <span>${[`${d.w} × ${d.h}`, d.hz ? `${d.hz} Hz` : '', d.primary ? t('primary') : ''].filter(Boolean).join(', ')}</span></figcaption></figure>`;
   }).join('')}</div>`;
 }
-async function refreshThumbs() {
-  if (open !== 'display') return;
+/* one loop per opening: closing and opening the displays again while a capture was still on its way left the old loop
+   running next to the new one (two screen captures at a time, one more for every reopening) */
+async function refreshThumbs(gen = ++thumbGen) {
+  const live = () => open === 'display' && gen === thumbGen;
+  if (!live()) return;
   const imgs = $$('img[data-thumb]', sheet);
-  for (const img of imgs) { const u = await SH.call('screen_thumb', +img.dataset.thumb, 520); if (u && open === 'display') { img.src = u; img.classList.add('on'); } }
-  if (open === 'display') thumbTimer = setTimeout(refreshThumbs, 700);
+  for (const img of imgs) { const u = await SH.call('screen_thumb', +img.dataset.thumb, 520); if (!live()) return; if (u) { img.src = u; img.classList.add('on'); } }
+  if (live()) thumbTimer = setTimeout(() => refreshThumbs(gen), 700);
 }
 
 async function html(id) {
@@ -83,7 +99,7 @@ async function html(id) {
         <div class="cs-big"><b id="csBig">${bv}</b><span>${esc(bl)}</span></div>
         ${k.stats ? `<div class="cs-stats">${k.stats().map(([a, b, hint]) => `<div><span>${a}</span><b${hint ? ` title="${esc(hint)}"` : ''}>${b}</b></div>`).join('')}</div>` : ''}
         ${k.chart ? `<div class="cs-chart"><span>${k.chart.label}</span><canvas></canvas></div>` : ''}
-        ${k.meter ? `<div class="cs-meter"><div><span>${k.meter().label}</span><b>${T.has('batteryHealth') ? Math.round(k.meter().v * 100) + ' %' : dash}</b></div><div class="bar ok"><span style="transform:scaleX(0)"></span></div></div>` : ''}
+        ${k.meter ? `<div class="cs-meter"><div><span>${k.meter().label}</span><b>${T.has('batteryHealth') ? SH.fmtPct(k.meter().v * 100) : dash}</b></div><div class="bar ok"><span style="transform:scaleX(0)"></span></div></div>` : ''}
         ${k.list ? `<div class="cs-list">${k.list().map(([i, a, b]) => `<div><span class="ri">${ic(i)}</span><span><b>${esc(a)}</b>${b ? `<small>${esc(b)}</small>` : ''}</span></div>`).join('')}</div>` : ''}`;
   return `<header class="cs-h"><span class="cs-ic">${ic(ICON[id] || id)}</span><div class="cs-t"><span>${esc(c.name)}</span><h2 id="csTitle">${esc((k.title && k.title()) || c.title)}</h2></div>
       <button class="iconbtn cs-x" aria-label="${t('Close')}">${ic('x')}</button></header>
@@ -110,7 +126,7 @@ function drawChart(t) {
   const data = T.hist[k.key].slice(-86); const mx = typeof k.max === 'function' ? k.max() : k.max; const max = mx || Math.max(1, ...data) * 1.15;
   const frac = state.settings.intensity === 'min' ? 0 : Math.min(1, (t - lastTick) / ((+state.settings.teleRate || 1000))); const step = r.width / (data.length - 3);
   const col = getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim() || '#9ED6FF';
-  ctx.strokeStyle = 'rgba(170,200,245,.07)'; for (let i = 1; i < 4; i++) { const y = Math.round(r.height * i / 4) + .5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(r.width, y); ctx.stroke(); }
+  ctx.strokeStyle = document.documentElement.dataset.mode === 'light' ? getComputedStyle(document.documentElement).getPropertyValue('--line').trim() : 'rgba(170,200,245,.07)'; for (let i = 1; i < 4; i++) { const y = Math.round(r.height * i / 4) + .5; ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(r.width, y); ctx.stroke(); }
   ctx.beginPath(); data.forEach((val, i) => { const px = (i - 1 - frac) * step, py = r.height - 3 - Math.min(1, val / max) * (r.height - 10); i ? ctx.lineTo(px, py) : ctx.moveTo(px, py); });
   ctx.strokeStyle = col; ctx.lineWidth = 1.8; ctx.lineJoin = 'round'; ctx.stroke();
   ctx.lineTo(r.width + step, r.height); ctx.lineTo(-step, r.height); ctx.closePath();
@@ -146,7 +162,7 @@ async function openComponent(id, given) {
   setTimeout(() => { const x = $('.cs-x', sheet); x && x.focus({ preventScroll: true }); }, 50);
 }
 function close(instant) {
-  if (!open) return; const was = origin; open = null; chart = null; clearTimeout(thumbTimer);
+  if (!open) return; const was = origin; open = null; chart = null; clearTimeout(thumbTimer); thumbGen++;
   if (instant) { root.classList.remove('on'); if (was) was.style.visibility = ''; return; }
   anim(scrim, [{ opacity: 1 }, { opacity: 0 }], { d: 220 });
   $$('.cs-h, .cs-b', sheet).forEach(el => anim(el, [{ opacity: 1 }, { opacity: 0 }], { d: 120 }));

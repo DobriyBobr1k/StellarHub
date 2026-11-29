@@ -30,16 +30,16 @@
 #v-storage .st-cs svg{width:var(--ic-s);height:var(--ic-s)}
 #v-storage .st-hint{font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 #v-storage [data-up] svg{width:var(--ic-m);height:var(--ic-m)}
-#v-storage .st-cvw{position:relative;flex:1;min-height:0;padding:0;overflow:hidden;border-radius:var(--r-m);background:rgba(6,10,20,.85)}
+#v-storage .st-cvw{position:relative;flex:1;min-height:0;padding:0;overflow:hidden;border-radius:var(--r-m);background:color-mix(in srgb,var(--void) 85%,transparent)}
 #v-storage .st-cvw canvas{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:pointer}
 #v-storage .st-tip{position:absolute;left:0;top:0;max-width:300px;padding:10px 12px;border-radius:var(--r-m);pointer-events:none;opacity:0;z-index:3;
-  background:color-mix(in oklab,var(--deep) 94%,transparent);border:1px solid var(--line2);box-shadow:0 18px 40px -16px rgba(0,0,0,.9);font-size:var(--fs-sm);display:flex;flex-direction:column;gap:2px;will-change:transform,opacity}
+  background:color-mix(in oklab,var(--deep) 94%,transparent);border:1px solid var(--line2);box-shadow:0 18px 40px -16px color-mix(in srgb,var(--shade) 90%,transparent);font-size:var(--fs-sm);display:flex;flex-direction:column;gap:2px;will-change:transform,opacity}
 #v-storage .st-tip b{font-weight:500;font-size:var(--fs-body);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #v-storage .st-tip span{overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
 #v-storage .st-tip i{display:inline-block;width:8px;height:8px;border-radius:var(--r-xs);margin-right:6px}
 /* scan: the ring surrounds the counter; path and speed below, all centered as one block */
 /* every piece has a fixed size: changing numbers and paths can't push the block sideways */
-#v-storage .st-scan{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:rgba(6,10,20,.6);overflow:hidden;contain:strict}
+#v-storage .st-scan{position:absolute;inset:0;z-index:4;display:flex;align-items:center;justify-content:center;background:color-mix(in srgb,var(--void) 60%,transparent);overflow:hidden;contain:strict}
 #v-storage .st-scan.done{display:none}
 /* before the first scan: a cover with the Scan button over the empty map; the side panels and the path bar come with the scan */
 #v-storage .st-idle{position:absolute;inset:0;z-index:5;display:none;flex-direction:column;align-items:center;justify-content:center;gap:var(--sp-sm);padding:var(--sp-lg);overflow:auto;
@@ -57,12 +57,14 @@
 #v-storage .st-rg{position:absolute;inset:30px;border-radius:50%;overflow:hidden;
   -webkit-mask:radial-gradient(closest-side,transparent calc(100% - 7px),#000 calc(100% - 6.2px));mask:radial-gradient(closest-side,transparent calc(100% - 7px),#000 calc(100% - 6.2px))}
 #v-storage .st-rg i{position:absolute;display:block;inset:0}
-#v-storage .st-tr{background:var(--raise2)}
-#v-storage .st-hv{top:0;bottom:0;width:50%;overflow:hidden;opacity:0;transition:opacity calc(300ms*var(--f))}
-#v-storage .st-hv.r{left:auto;right:0} #v-storage .st-hv.l{left:0;right:auto}
-#v-storage .st-hv>i{top:0;bottom:auto;right:auto;height:100%;width:200%;left:-100%;background:linear-gradient(90deg,transparent 50%,var(--accent2) 50%);transform:rotate(-180deg);transition:transform calc(900ms*var(--f)) linear;will-change:transform}
-#v-storage .st-hv.l>i{left:0;transform:rotate(0deg)}
-#v-storage .st-dial.det .st-hv{opacity:1}
+#v-storage .st-tk{background:var(--raise2)}
+/* the measured fill: ONE stroke on a circle (pathLength 100, starting at 12 o'clock, clockwise) whose dash offset glides.
+   It used to be two half discs, each with its own transition: a jump across 50 % (a big file counted at once) started
+   the left half at 6 o'clock while the right one was still turning, and a second short arc showed below. The stroke is
+   wider than the band and the ring mask above cuts both its edges, so it looks exactly like the band. */
+#v-storage .st-av{position:absolute;inset:0;width:100%;height:100%;opacity:0;transition:opacity calc(300ms*var(--f))}
+#v-storage .st-av circle{fill:none;stroke:var(--accent2);stroke-width:9;stroke-dasharray:100 100;stroke-dashoffset:100;transition:stroke-dashoffset calc(900ms*var(--f)) linear}
+#v-storage .st-dial.det .st-av{opacity:1}
 #v-storage .st-dial.det .st-co{display:none}
 #v-storage .st-co{background:conic-gradient(from 0deg,transparent 0 38%,color-mix(in oklab,var(--accent2) 18%,transparent) 62%,var(--accent2) 100%);opacity:0;transition:opacity calc(400ms*var(--f))}
 #v-storage .st-scan.busy .st-co{opacity:1;animation:stspin calc(1400ms*var(--f) + 500ms) linear infinite;will-change:transform}
@@ -98,7 +100,7 @@ html[data-int=min] #v-storage .st-scan.busy .st-co{animation:none;opacity:.6}
 #v-storage .st-dpt{font-size:var(--fs-sm);max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #v-storage .st-br{position:relative}
 #v-storage .st-ask{position:absolute;right:8px;top:50%;translate:0 -50%;z-index:2;display:flex;align-items:center;gap:6px;font-size:var(--fs-sm);color:var(--ink);white-space:nowrap;
-  padding:5px 6px 5px 12px;border-radius:var(--r-m);background:var(--deep);border:1px solid var(--line2);box-shadow:0 14px 30px -14px rgba(0,0,0,.8)}
+  padding:5px 6px 5px 12px;border-radius:var(--r-m);background:var(--deep);border:1px solid var(--line2);box-shadow:0 14px 30px -14px color-mix(in srgb,var(--shade) 80%,transparent)}
 #v-storage .st-br:has(.st-ask) .st-ba{opacity:1}
 #v-storage .st-tr.loading .st-tw{animation:stspin 0.9s linear infinite}
 @keyframes stspin{to{transform:rotate(360deg)}}
@@ -115,6 +117,12 @@ html[data-int=min] #v-storage .st-scan.busy .st-co{animation:none;opacity:.6}
 #v-storage .st-sv span{font-size:var(--fs-cap);color:var(--mute);margin-top:4px;white-space:nowrap}
 #v-storage .st-sp{width:100%;height:17px;line-height:17px;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:clip;text-align:center;flex:none}
 #v-storage .st-ss{width:100%;height:17px;line-height:17px;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:center;font-variant-numeric:tabular-nums;flex:none}
+/* why this scan is slower (the NTFS file table could not be read): one line, only when it happens */
+#v-storage .st-fn{display:none;align-items:center;justify-content:center;gap:6px;width:100%;height:17px;line-height:17px;font-size:var(--fs-sm);white-space:nowrap;flex:none}
+#v-storage .st-fn.on{display:flex;animation:stfn calc(320ms*var(--f)) var(--e-out)}
+#v-storage .st-fn svg{width:var(--ic-s);height:var(--ic-s);flex:none}
+#v-storage .st-fn span{overflow:hidden;text-overflow:ellipsis}
+@keyframes stfn{from{opacity:0}}
 #v-storage .st-side{display:flex;flex-direction:column;gap:var(--sp-md);min-height:0}
 #v-storage .st-info{flex:none}
 #v-storage .st-skel{display:flex;flex-direction:column;gap:10px}

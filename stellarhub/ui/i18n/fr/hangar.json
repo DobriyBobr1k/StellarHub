@@ -187,7 +187,7 @@
  "{n} apps": "{n} applications",
  "Checking what's installed…": "Vérification de ce qui est installé…",
  "Couldn't check what's installed.": "Impossible de vérifier ce qui est installé.",
- "{n} of these are installed": "{n} de celles-ci sont installées",
+ "{n} of these are installed": "{n} déjà installées",
  "Search apps, or anything on winget": "Cherchez une appli, ici ou sur winget",
  "Clear the search": "Effacer la recherche",
  "All": "Tous",
@@ -394,5 +394,6 @@
  "Windows is asking for permission: look for the flashing shield in the taskbar": "Windows demande une autorisation : cherchez le bouclier qui clignote dans la barre des tâches",
  "{state} · no news for {min} min": "{state} · rien de nouveau depuis {min} min",
  "winget isn't available on this PC. Install or update App Installer from the Microsoft Store.": "winget n'est pas disponible sur ce PC. Installez ou mettez à jour Programme d'installation d'application depuis le Microsoft Store.",
-  "Installing apps": "Installation des applications"
+  "Installing apps": "Installation des applications",
+  "Waiting for another installation to finish…": "En attente de la fin d'une autre installation…"
 }

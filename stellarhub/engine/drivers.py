@@ -1,5 +1,6 @@
 """Driver Updater engine. Everything is real:
-- inventory: Win32_PnPSignedDriver (+ the state of each device from Win32_PnPEntity)
+- inventory: the PnP manager through SetupAPI (what Win32_PnPSignedDriver and Win32_PnPEntity read; WMI, then
+  PowerShell, are the fallbacks)
 - search and install: Windows Update (COM Microsoft.Update.Session), signed drivers only, no telemetry
 - problems: devices with errors (ConfigManagerErrorCode), disabled and disconnected ("ghost") devices
 - backup: pnputil /export-driver and /add-driver
@@ -127,7 +128,178 @@ def _inventory_wmi():
     return rows
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _DEVPROPKEY(ctypes.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
+
+
+class _SP_DEVINFO_DATA(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("ClassGuid", _GUID), ("DevInst", ctypes.c_uint32), ("Reserved", ctypes.c_void_p)]
+
+
+def _devpkey(guid, pid):
+    import uuid
+    b = uuid.UUID(guid).bytes_le
+    g = _GUID.from_buffer_copy(b)
+    return _DEVPROPKEY(g, pid)
+
+
+_DEV = "a45c254e-df1c-4efd-8020-67d146a850e0"       # DEVPKEY_Device_*
+_DRV = "a8b865dd-2e3d-4094-ad97-e593a70c75d6"       # DEVPKEY_Device_Driver* (the installed driver package)
+_KEYS = {"desc": (_DEV, 2), "hwids": (_DEV, 3), "cls": (_DEV, 9), "mfg": (_DEV, 13), "friendly": (_DEV, 14),
+         "date": (_DRV, 2), "ver": (_DRV, 3), "inf": (_DRV, 5), "provider": (_DRV, 9)}
+
+
+def _inf_text(value):
+    """A device's DeviceDesc / Mfg as stored in its Enum key ("@oem12.inf,%desc%;NVIDIA High Definition Audio") ->
+    the INF's own text after the ";", which is what Win32_PnPSignedDriver reports (in English, whatever the Windows
+    language; the localized string costs ~1 ms per device to resolve). A plain value is returned as it is."""
+    if not isinstance(value, str):
+        return None
+    if value.startswith("@"):
+        return value.split(";", 1)[1] if ";" in value else None
+    return value
+
+
+def _enum_text(iid):
+    """(DeviceDesc, Mfg) of a device from HKLM\\SYSTEM\\CurrentControlSet\\Enum (readable without administrator)."""
+    import winreg
+    out = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\" + iid) as k:
+            for name in ("DeviceDesc", "Mfg"):
+                try:
+                    out.append(_inf_text(winreg.QueryValueEx(k, name)[0]))
+                except OSError:
+                    out.append(None)
+    except OSError:
+        return None, None
+    return tuple(out)
+
+
+def _filetime_date(raw):
+    """A DEVPROP_TYPE_FILETIME (8 bytes) -> 'YYYY-MM-DD'. Driver dates are stored as midnight UTC of the INF's date, so
+    the UTC day is the date the INF names (the one Device Manager and pnputil show)."""
+    import datetime
+    ft = int.from_bytes(raw[:8], "little")
+    try:
+        return (datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=ft // 10)).strftime("%Y-%m-%d") if ft else ""
+    except (OverflowError, ValueError):
+        return ""
+
+
+def present_devices():
+    """Every device that is present (connected), from the PnP manager through SetupAPI, read-only. Yields one object
+    per device: .iid (instance id), .problem (Device Manager's problem code, 0 = none, None if unknown) and
+    .prop(key) for the properties in _KEYS (strings, the first of a list, FILETIME dates as 'YYYY-MM-DD'). Strings are
+    in the interface language, as Device Manager shows them. Raises OSError when SetupAPI cannot list devices."""
+    from ctypes import wintypes
+    sa = ctypes.WinDLL("setupapi", use_last_error=True)
+    cm = ctypes.WinDLL("cfgmgr32")
+    sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD]
+    sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_SP_DEVINFO_DATA)]
+    sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA), ctypes.c_wchar_p,
+                                               wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    sa.SetupDiGetDevicePropertyW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA), ctypes.POINTER(_DEVPROPKEY),
+                                             ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    cm.CM_Get_DevNode_Status.argtypes = [ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), wintypes.DWORD,
+                                         ctypes.c_ulong]
+    keys = {k: _devpkey(*v) for k, v in _KEYS.items()}
+    h = sa.SetupDiGetClassDevsW(None, None, None, 0x2 | 0x4)  # DIGCF_PRESENT | DIGCF_ALLCLASSES
+    if not h or h == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), "SetupDiGetClassDevs failed")
+    buf = [ctypes.create_string_buffer(2048)]
+
+    class Dev:
+        def __init__(self, info, iid):
+            self.info, self.iid = info, iid
+            status, problem = ctypes.c_ulong(0), ctypes.c_ulong(0)
+            self.problem = None
+            if cm.CM_Get_DevNode_Status(ctypes.byref(status), ctypes.byref(problem), info.DevInst, 0) == 0:
+                self.problem = problem.value if status.value & 0x400 else 0  # DN_HAS_PROBLEM
+
+        def prop(self, key):
+            t, need = ctypes.c_uint32(0), wintypes.DWORD(0)
+            for _ in range(2):
+                b = buf[0]
+                if sa.SetupDiGetDevicePropertyW(h, ctypes.byref(self.info), ctypes.byref(keys[key]), ctypes.byref(t), b,
+                                                ctypes.sizeof(b), ctypes.byref(need), 0):
+                    break
+                if ctypes.get_last_error() != 122 or need.value <= ctypes.sizeof(b):  # ERROR_INSUFFICIENT_BUFFER
+                    return None
+                buf[0] = ctypes.create_string_buffer(need.value)
+            else:
+                return None
+            raw = buf[0].raw[:need.value]
+            if t.value == 0x12:  # DEVPROP_TYPE_STRING
+                return raw.decode("utf-16-le", "replace").rstrip("\0") or None
+            if t.value == 0x2012:  # DEVPROP_TYPE_STRING_LIST: the first one (for hardware ids, the most specific)
+                return raw.decode("utf-16-le", "replace").split("\0")[0] or None
+            if t.value == 0x10 and len(raw) >= 8:  # DEVPROP_TYPE_FILETIME
+                return _filetime_date(raw)
+            return None
+
+    try:
+        i = 0
+        while True:
+            info = _SP_DEVINFO_DATA()
+            info.cbSize = ctypes.sizeof(info)
+            if not sa.SetupDiEnumDeviceInfo(h, i, ctypes.byref(info)):
+                break
+            i += 1
+            iid = ctypes.create_unicode_buffer(512)
+            if sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(info), iid, 512, None):
+                yield Dev(info, iid.value)
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(h)
+
+
+def device_problems():
+    """[{"Name", "ConfigManagerErrorCode"}] of the connected devices Device Manager marks with a problem: what
+    Win32_PnPEntity WHERE ConfigManagerErrorCode<>0 returns (its names are in the interface language too), in ~15 ms
+    instead of ~270 ms."""
+    out = []
+    for d in present_devices():
+        if d.problem:
+            out.append({"Name": d.prop("friendly") or d.prop("desc"), "ConfigManagerErrorCode": d.problem, "DeviceID": d.iid})
+    return out
+
+
+def _inventory_setupapi():
+    """The rows _INV returns, read from the PnP manager through SetupAPI, the source Win32_PnPSignedDriver reads too,
+    without its per-driver signature check (2.5-5 s for ~300 devices, against ~0.1 s here) and with the driver date
+    as the INF gives it: Win32_PnPSignedDriver reads the "M-D-YYYY" text with the day first on a day-first Windows, so
+    a driver of 8 November (11-8-2026) was dated 11 August, and an older offer could look newer than it. Present
+    devices only, as Win32_PnPSignedDriver lists them. The signature ("s") is not read: nothing uses it."""
+    rows = []
+    for d in present_devices():
+        ver = d.prop("ver")
+        if not ver:
+            continue
+        name, mfg = _enum_text(d.iid)
+        name = name or d.prop("desc")
+        if not name:
+            continue
+        cls = d.prop("cls")
+        rows.append({"n": name, "c": cls.upper() if cls else "", "p": d.prop("provider"), "v": ver,
+                     "d": d.prop("date") or "", "inf": d.prop("inf"), "hw": d.prop("hwids"), "id": d.iid,
+                     "m": mfg if mfg is not None else d.prop("mfg"), "e": d.problem})
+    return rows
+
+
 def _inventory():
+    try:
+        rows = _inventory_setupapi()
+        if rows:
+            return rows
+    except Exception as e:  # noqa: BLE001
+        print("[drivers] SetupAPI failed, using WMI:", e, flush=True)
     try:
         return _inventory_wmi()
     except Exception as e:
@@ -164,9 +336,12 @@ $out = foreach ($u in $r.Updates) {
     maker=[string]$u.DriverManufacturer; provider=[string]$u.DriverProvider; model=[string]$u.DriverModel; hw=[string]$u.DriverHardwareID
     date= if ($dv -and $dv.Year -ge 1995) { $dv.ToString('yyyy-MM-dd') } else { '' }
     mb=[math]::Round($u.MaxDownloadSize / 1MB, 1); reboot=[bool]($u.InstallationBehavior.RebootBehavior -ne 0)
-    eula=[bool]$u.EulaAccepted }
+    eula=[bool]$u.EulaAccepted; browse=[bool]$u.BrowseOnly; auto=[bool]$u.AutoSelectOnWebSites }
 }
-ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
+# every device Windows knows, connected or not: an offer can match only a device that was unplugged long ago
+$dev = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -or $_.CompatibleID } | ForEach-Object {
+  [pscustomobject]@{ p=[bool]$_.Present; n=[string]$_.FriendlyName; c=[string]$_.Class; hw=@($_.HardwareID); cid=@($_.CompatibleID) } })
+ConvertTo-Json -InputObject ([pscustomobject]@{ u=@($out); d=$dev }) -Depth 4 -Compress
 """
 
 
@@ -175,18 +350,80 @@ def _ver_from_title(t):
     return m[-1] if m else ""
 
 
+def _id_prefix(short, long):
+    """True when hardware id `short` is `long` or a less specific form of it ("PCI\\VEN_10DE&DEV_2D04" of
+    "PCI\\VEN_10DE&DEV_2D04&SUBSYS_..."), cut at a separator: "ACPI\\INT340" is not a form of "ACPI\\INT3400"."""
+    return long.startswith(short) and (len(long) == len(short) or long[len(short)] in "&\\_")
+
+
 def _match(update, drivers):
     hw = (update.get("hw") or "").lower()
     model = (update.get("model") or "").lower()
     best = None
     for d in drivers:
         dh = (d.get("hw") or "").lower()
-        if hw and dh and (dh.startswith(hw) or hw.startswith(dh)):
+        if hw and dh and (_id_prefix(hw, dh) or _id_prefix(dh, hw)):
             if best is None or len(dh) > len(best.get("hw") or ""):
                 best = d
     if not best and model:
         best = next((d for d in drivers if d["name"].lower() == model), None)
     return best
+
+
+def _devices_for(hwid, devices):
+    """The devices (connected or not) that list `hwid` among their hardware or compatible ids, as Windows Update
+    matched it. Exact, case-insensitive: Windows Update offers a driver for one of the device's own ids."""
+    h = (hwid or "").strip().lower()
+    if not h:
+        return []
+    out = []
+    for d in devices or []:
+        ids = [x.lower() for x in (d.get("hw") or []) + (d.get("cid") or []) if isinstance(x, str)]
+        if h in ids:
+            out.append(d)
+    return out
+
+
+def _classify(update, current, devices):
+    """How safe an offer is to install without looking, following Windows Update's own rules: Windows Settings ticks
+    nothing under "Optional updates" (BrowseOnly offers), and an offer for a device that is no longer connected (a
+    "ghost" left by a card or a phone plugged in years ago) or older than the driver in use is never what the user
+    wants by default.
+
+    -> {"present": True (a connected device has that id) / False (only disconnected ones) / None (no device found or
+        the device list was not read), "device": the device's name, "optional", "older", "classChange", "preselect"}"""
+    devs = _devices_for(update.get("hw"), devices)
+    live = [d for d in devs if d.get("p")]
+    present = True if live else (False if devs else None)
+    device = ((live or devs)[0].get("n") or "") if devs else ""
+    optional = update.get("browse")
+    optional = True if optional is None else bool(optional)  # an old saved search did not record it: the careful answer
+    if present is False:
+        current = None  # the installed driver it was paired with belongs to some other, connected device
+    elif present is None and current:
+        present = True  # the inventory lists connected devices only, and one of them has a driver this offer replaces
+    older = bool(current and current.get("date") and update.get("date") and update["date"] < current["date"])
+    cls_change = bool(current and current.get("cls") and update.get("cls")
+                      and current["cls"].upper() != str(update["cls"]).upper())
+    preselect = present is True and not optional and not older and not cls_change
+    return {"present": present, "device": device, "optional": optional, "older": older, "classChange": cls_change,
+            "preselect": preselect}
+
+
+def _parse_search(out):
+    """(updates, devices or None) from the search script's output (also the older shape: a bare list of updates)."""
+    data = _json_lines(out)
+    if not data:
+        return [], None
+    first = data[0]
+    if isinstance(first, dict) and "u" in first:
+        ups = first.get("u") or []
+        devs = first.get("d")
+        return [u for u in (ups if isinstance(ups, list) else [ups]) if isinstance(u, dict)], \
+            ([d for d in (devs if isinstance(devs, list) else [devs]) if isinstance(d, dict)] if devs is not None else None)
+    if isinstance(first, list):
+        return [u for u in first if isinstance(u, dict)], None
+    return [u for u in data if isinstance(u, dict)], None
 
 
 def search(job):
@@ -220,20 +457,25 @@ def search(job):
             raise done["err"]
         raise RuntimeError(tr("Windows Update did not respond: {error}", error=done["err"]))
     out, err = done.get("out", ("", ""))
-    data = _json_lines(out)
-    ups = data[0] if data and isinstance(data[0], list) else (data if data and isinstance(data[0], dict) else [])
-    if not data and err.strip():
+    ups, devices = _parse_search(out)
+    if not ups and devices is None and err.strip():
         raise RuntimeError(tr("Windows Update returned an error: {error}", error=err.strip().splitlines()[-1][:300]))
     t.join(60)
     job.progress(.92, tr("Comparing with your installed drivers"), phase=3)
     res = []
     for u in ups:
+        if not u.get("id"):
+            continue
         d = _match(u, drivers)
-        res.append({"id": u["id"], "title": u["title"], "ver": _ver_from_title(u["title"]), "date": u.get("date") or "",
+        cur = ({"name": d["name"], "version": d["version"], "date": d["date"], "cls": d["cls"],
+                "provider": d["provider"], "instance": d["instance"]} if d else None)
+        k = _classify(u, cur, devices)
+        if k["present"] is False:
+            cur = None  # the driver in use belongs to another (connected) device: "from X to Y" would be wrong
+        res.append({"id": u["id"], "title": u.get("title") or "", "ver": _ver_from_title(u.get("title")), "date": u.get("date") or "",
                     "mb": u.get("mb") or 0, "reboot": bool(u.get("reboot")), "cls": (u.get("cls") or "").upper(),
                     "maker": u.get("maker") or u.get("provider") or "", "model": u.get("model") or "", "hw": u.get("hw") or "",
-                    "current": ({"name": d["name"], "version": d["version"], "date": d["date"], "cls": d["cls"],
-                                 "provider": d["provider"], "instance": d["instance"]} if d else None)})
+                    "current": cur, **k})
     payload = {"at": time.time(), "updates": res}
     _save_json(LAST, payload)
     job.progress(1, tr("Done"), phase=4)

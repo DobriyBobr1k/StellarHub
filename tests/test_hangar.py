@@ -223,6 +223,40 @@ class Queue(TempData):
         self.assertEqual(run["scope"], "user")
         self.assertEqual([x["st"] for x in run["items"]], ["done", "fail", "skip", "done"])
 
+    def test_an_install_windows_refuses_while_another_runs_waits_its_turn(self):
+        from unittest import mock
+        from stellarhub.engine import updater as U
+        calls = self.fake({
+            "Wait.App": [(0x8A150102, ["Another installation is already in progress."]),
+                         (0x8A150049, ["Installer failed with exit code: 1618"]),
+                         (0, ["Successfully installed"])],
+            "Never.App": [(0x8A150102, ["busy"])] * U._BUSY_TRIES,
+        })
+        with mock.patch.object(U, "_BUSY_WAIT", 0):
+            r = h.install(FakeJob(), [{"id": "Wait.App", "name": "Wait"}, {"id": "Never.App", "name": "Never"}], {})
+        self.assertEqual([s["st"] for s in r["items"]], ["done", "fail"])
+        self.assertEqual(sum(1 for c in calls if "Wait.App" in c), 3)
+        self.assertEqual(sum(1 for c in calls if "Never.App" in c), U._BUSY_TRIES)  # then it says why
+        self.assertEqual(r["items"][1]["msg"], tr("Another installation is running. Try again when it finishes."))
+
+    def test_the_wait_and_the_install_phase_reach_the_ui(self):
+        """jobs.Job sends progress at most every 0.1 s: the start and end of a busy wait and the switch to installing
+        must still be sent (they were dropped, so "Waiting for another installation" never showed)."""
+        from unittest import mock
+        from stellarhub.engine import jobs, updater as U
+        sent = []
+        self.addCleanup(jobs.set_emitter, jobs._emit)
+        jobs.set_emitter(lambda ev, m: sent.append([dict(s) for s in m["data"].get("items", [])]))
+        self.fake({"Wait.App": [(0x8A150102, ["  ██  1.0 MB / 2.0 MB", "Another installation is already in progress."]),
+                                (0, ["  ████  2.0 MB / 2.0 MB", "Starting package install...", "Successfully installed"])]})
+        with mock.patch.object(U, "_BUSY_WAIT", 0):
+            r = h.install(jobs.Job("t"), [{"id": "Wait.App", "name": "Wait"}], {})
+        self.assertEqual(r["items"][0]["st"], "done")
+        seen = [(s[0]["st"], bool(s[0].get("wait"))) for s in sent if s]
+        self.assertIn(("down", True), seen)
+        self.assertIn(("inst", False), seen)
+        self.assertLess(seen.index(("down", True)), seen.index(("inst", False)))
+
     def test_cancel_stops_the_queue(self):
         def run(cmd, on_text=None, job=None, timeout=None):
             job.cancelled = True
@@ -261,11 +295,43 @@ class Translations(unittest.TestCase):
         descs = re.findall(r"""^\s*A\('[^']+', '[^']*', '[^']*', '\w+', t\((?:'([^']*)'|"([^"]*)")\)""", js, re.M)
         descs = [a or b for a, b in descs]
         self.assertGreaterEqual(len(descs), 120)
-        for lang in ("es", "pt", "it", "fr", "zh", "ja"):
+        for lang in ("es", "pt", "it", "fr", "zh", "ja", "ru"):
             with open(os.path.join(UI, "i18n", lang, "hangar.json"), encoding="utf-8") as fh:
                 d = json.load(fh)
             missing = [x for x in descs if x not in d]
             self.assertEqual(missing, [], lang)
+
+
+@unittest.skipUnless(shutil.which("node"), "needs Node.js")
+class QueueToast(unittest.TestCase):
+    """The toast when the queue ends tells about that run only: the list keeps earlier runs until Clear the list, and
+    a second install of one app said "3 apps installed."; a run where winget found it already installed says so."""
+    def test_each_run_reports_only_its_own_installs(self):
+        import subprocess
+        from tests.test_ui_dialogs import js_function
+        with open(os.path.join(UI, "js", "modules", "hangar.js"), encoding="utf-8") as fh:
+            src = fh.read()
+        js = r"""
+          const t = (s, v) => v ? s.replace(/\{(\w+)\}/g, (m, k) => k in v ? v[k] : m) : s, toasts = [], ends = [];
+          const SH = { toast: m => toasts.push(m) }, retryFailed = () => {};
+          const Q = { list: [], act: null };
+          """ + js_function(src, "finishedToast") + js_function(src, "counts") + r"""
+          const run = (...sts) => { sts.forEach(st => Q.list.push({ st })); Q.act = { end: r => { ends.push(r.ok); return false; } }; finishedToast(); };
+          run('done', 'done'); run('done'); run('skip'); run('fail', 'done');
+          Q.list[0].st = 'queued'; Q.list[0].told = false; run(); Q.list[0].st = 'done'; run();  /* a retry: only it */
+          process.stdout.write(JSON.stringify({ toasts, ends }));
+        """
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        f = os.path.join(d, "t.js")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write(js)
+        r = subprocess.run(["node", f], capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["toasts"], ["2 apps installed.", "1 app installed.", "1 was already installed.",
+                                         "1 app installed. 1 failed.", "1 app installed."])
+        self.assertEqual(out["ends"], [True, True, True, True, True])
 
 
 if __name__ == "__main__":

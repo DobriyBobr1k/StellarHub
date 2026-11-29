@@ -131,6 +131,9 @@ const LBL = { cores: [/^(cores|n\u00facleos)$/i, 'Cores'], threads: [/^(threads|
 const specRows = rows => (rows || []).map(([a, b]) => `<dt>${esc(_t(a))}</dt><dd>${esc(b)}</dd>`).join('');
 async function eng(fn_, ...a) { try { return await SH.engine('monitor', fn_, ...a); } catch (e) { console.error(e); return null; } }
 const cache = {};   /* slow engine results: requested once per tab visit */
+/* a panel whose engine call failed: what happened and Try again (RETRY[tab] asks again), never a skeleton forever */
+const RETRY = {};
+const errState = tab => SH.emptyState({ art: 'error', small: true, title: _t("Couldn't read from Windows"), action: { label: _t('Try again'), data: `data-retry="${tab}"`, icon: 'restore' } });
 async function load(k, fn_, ...a) { if (cache[k] && Date.now() - cache[k].t < 30000) return cache[k].d; const d = await eng(fn_, ...a); if (d !== undefined) cache[k] = { t: Date.now(), d }; return d; }
 /* cores: the first 2×P threads belong to the performance cores (with HT), the rest to the efficient ones (no HT) */
 function coreSplit() {
@@ -239,8 +242,8 @@ function topList(t, el, key, n, fmt, max) {
 }
 const mb = v => v >= 1024 ? fmt1(v / 1024) + ' GB' : fmtInt(v) + ' MB';
 /* the percent sign follows the language: "9,3 %" (es, fr: non-breaking space) but "9.3%" (en, pt, it, zh) */
-const PCT_SP = { es: '\u00a0', fr: '\u202f' }[SH.i18n && SH.i18n.lang] || '';
-const pct = v => (v < 10 ? fmt1(v) : fmtInt(v)) + PCT_SP + '%';
+const PCT_SP = SH.PCT_SP;  /* the language's space before % (core.js SH.fmtPct) */
+const pct = v => SH.fmtPct(v, 'auto');
 function upt(s) { if (SH.fmtUptime) return SH.fmtUptime(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h >= 48 ? _t('{d} days {h} h', { d: Math.floor(h / 24), h: h % 24 }) : h ? `${h} h ${m} min` : `${m} min`; }
 
 /* ---------- HTML pieces ---------- */
@@ -266,6 +269,7 @@ const why = {
   gpuState: { asleep: _t('The dedicated GPU is powered down to save energy. StellarHub does not wake it just to read its sensors: they come back as soon as a program uses it.'),
     idle: _t('On battery and idle: sensor reading is paused so the dedicated GPU can power down. Usage and video memory are still live.') },
   fan: _t('Windows does not report fan speed; the manufacturer\'s firmware or its own app controls it.'),
+  cpuPower: _t('Windows has no energy meter for this processor, and reading its own power sensor needs a kernel driver, which StellarHub does not install.'),
 };
 
 R.overview = (el, t) => {
@@ -312,7 +316,7 @@ R.cpu = (el, t) => {
       <div class="chwrap tall">${cv('cCh')}</div>${axis}</div>
     <div class="pan" data-asm>${head(_t('Status'), _t('live'))}<div class="stats">
       ${stat(_t('Frequency'), 'cF', 'GHz', _t('base {v}', { v: esc(row('cpu', LBL.base) || '–') }))}${stat(_t('Temperature'), 'cT', '°C', '<span id="cTw"></span>')}
-      <div class="st"><span class="sl">${_t('Fan')}</span><b>${fanIc('cFan')}<span id="cFn">–</span><small>rpm</small></b><span class="ss" id="cFnW"></span></div>
+      ${stat(_t('Power draw'), 'cPw', 'W', '<span id="cPwW"></span>')}
       ${stat(_t('Processes'), 'cP', '', '<span id="cPh"></span>')}${stat(_t('Busy threads'), 'cHo', _t('of {n}', { n: sp.threads }), _t('above 50%'))}${stat(_t('Uptime'), 'cUp', '', _t('since the last startup'))}</div></div>
     <div class="pan wide" data-asm>${head(_t('Cores'), sp.p && sp.e ? _t('{p} performance and {e} efficient', { p: sp.p, e: sp.e }) : sp.cores ? _t('{n} cores', { n: sp.cores }) : _t('{n} cores', { n: '–' }))}
       <div class="cores">${sp.p ? `<div class="cg"><span class="cgl">${_tc('Performance')}</span><div class="pc" id="cPc"></div></div>` : ''}${sp.e ? `<div class="cg"><span class="cgl">${sp.p ? _tc('Efficient') : _t('Cores')}</span><div class="ec" id="cEc"></div></div>` : ''}</div></div>
@@ -322,12 +326,13 @@ R.cpu = (el, t) => {
   </div>`;
   num(t, S(el, 'cU'), v => v.cpu);
   chart(t, S(el, 'cCh'), { series: [{ key: 'cpu', col: 'accent', fill: true, label: _t('Usage') }, { key: 'cpuTemp', col: 'accent2', dash: [5, 4], w: 1.5, label: _tc('Temp.'), unit: ' °C', opt: true }] });
-  num(t, S(el, 'cF'), v => v.cpuFreq, fmt1); num(t, S(el, 'cT'), v => v.cpuTemp); num(t, S(el, 'cFn'), v => v.fanCpu); fan(t, S(el, 'cFan'), v => v.fanCpu);
+  num(t, S(el, 'cF'), v => v.cpuFreq, fmt1); num(t, S(el, 'cT'), v => v.cpuTemp); num(t, S(el, 'cPw'), v => v.cpuPower, fmt1);
   fn(t, v => {
     S(el, 'cTw').textContent = nil(v.cpuTemp) ? _t('Windows does not report it') : !v.cpuTempSrc || v.cpuTempSrc === 'acpi' ? _t('ACPI thermal zone') : _t('from {app}', { app: v.cpuTempSrc });
     S(el, 'cTw').title = nil(v.cpuTemp) ? why.cpuTemp() : '';
-    S(el, 'cFnW').textContent = nil(v.fanCpu) ? _t('Windows does not report it') : _t('automatic');
-    S(el, 'cFnW').title = why.fan; $('.ltemp', el).hidden = REAL() && nil(v.cpuTemp);
+    /* the whole package, from Windows' energy meter (RAPL); Windows never reports the processor fan (it was always "—") */
+    S(el, 'cPwW').textContent = nil(v.cpuPower) ? _t('Windows does not report it') : _t('whole processor');
+    S(el, 'cPwW').title = nil(v.cpuPower) ? why.cpuPower : ''; $('.ltemp', el).hidden = REAL() && nil(v.cpuTemp);
     S(el, 'cPh').textContent = nil(v.threadsTotal) ? '' : _t('and {n} threads', { n: fmtInt(v.threadsTotal) });
   });
   num(t, S(el, 'cP'), v => REAL() ? v.procs : 287); num(t, S(el, 'cHo'), v => (v.threads || []).filter(x => x > .5).length); num(t, S(el, 'cUp'), v => v.uptime, upt, 400, 40);
@@ -336,6 +341,15 @@ R.cpu = (el, t) => {
   if (ec) { ec.innerHTML = Array.from({ length: sp.e }, (_, i) => `<div class="core e"><div class="th"><b></b></div><span>${sp.p ? 'E' : 'N'}${i + 1}</span></div>`).join(''); $$('.th b', ec).forEach((b, i) => bar(t, b, v => (v.threads || [])[sp.p * 2 + i], 'y')); }
   topList(t, S(el, 'cTop'), 'cpu', 6, pct, 0);
 };
+
+/* the note under the integrated graphics. With no dedicated GPU (gpuState 'integrated') the chip above IS the GPU: it
+   said "This PC has no active integrated graphics" there (handhelds, tablets, mini PCs, most all-in-ones). A desktop's
+   integrated graphics draw no laptop screen. */
+function iNote(igpu, v) {
+  if (!igpu) return v && v.gpuState === 'integrated' ? _t('The graphics built into the processor are the only ones in this PC, so the chart above is theirs.') : _t('This PC has no active integrated graphics.');
+  return ['desktop', 'mini'].includes(PC().type) ? _t('Built into the processor. It only draws a screen plugged into the motherboard; the dedicated GPU does the rest.')
+    : _t('Drives the laptop screen and saves battery. The dedicated GPU kicks in when a program asks for it.');
+}
 
 R.gpu = (el, t) => {
   const g = comp('gpu'), igpu = row('gpu', LBL.igpu);
@@ -352,7 +366,7 @@ R.gpu = (el, t) => {
       <p class="mnote gstate" id="gState" hidden></p></div>
     <div class="pan" data-asm>${head(esc(short(igpu) || _t('Integrated graphics')), _t('Integrated'))}
       ${igpu ? `<div class="igu"><div class="big"><span id="gI">–</span><small>%</small></div><div class="chwrap sm">${cv('gICh')}</div></div>` : ''}
-      <p class="mnote">${igpu ? _t('Drives the laptop screen and saves battery. The dedicated GPU kicks in when a program asks for it.') : _t('This PC has no active integrated graphics.')}</p></div>
+      <p class="mnote" id="gINote">${iNote(igpu, V())}</p></div>
     <div class="pan" data-asm>${head(_t('Using the GPU'), procInfo.gpuPerProcess === false ? _t('not available') : '')}<div class="tops" id="gTop"></div></div>
     <div class="pan" data-asm>${head(_t('Displays'), `${mons.length || '–'}`)}<div class="rows">
       ${mons.map(m => `<div class="row"><span class="ri">${ic('display')}</span><span class="rt"><b>${m.internal ? _t('Laptop screen') : _t('External monitor')}</b><span>${esc([m.vendor, m.name || m.code].filter(Boolean).join(' '))}${m.inches ? `, ${m.inches}"` : ''}</span></span><span class="chip ok">${_t('Active')}</span></div>`).join('') || SH.emptyState({ art: 'none', small: true, title: _t('No display data.') })}</div></div>
@@ -365,6 +379,7 @@ R.gpu = (el, t) => {
     S(el, 'gFnW').textContent = nil(v.fanGpu) ? _t('Windows does not report it') : _t('automatic'); S(el, 'gFnW').title = why.fan;
     const st = S(el, 'gState'), msg = why.gpuState[v.gpuState] || '';
     if (st.textContent !== msg) { st.textContent = msg; st.hidden = !msg; }
+    const nt = S(el, 'gINote'), note = iNote(igpu, v); if (nt.textContent !== note) nt.textContent = note;
   });
   if (S(el, 'gI')) { num(t, S(el, 'gI'), v => v.igpu); chart(t, S(el, 'gICh'), { series: [{ key: 'igpu', col: 'accent2', fill: true, label: _t('Usage') }] }); }
   num(t, S(el, 'gV'), v => v.vram, fmt1); num(t, S(el, 'gVT'), v => v.vramTotal); bar(t, S(el, 'gVB'), v => v.vramTotal ? v.vram / v.vramTotal : 0);
@@ -413,7 +428,8 @@ R.memory = (el, t) => {
 
 /* ---------- disks: real SMART health and partitions ---------- */
 const gb = b => b >= 1e12 ? fmt1(b / 1e12) + ' TB' : b >= 1e9 ? fmtInt(b / 1e9) + ' GB' : fmtInt(b / 1e6) + ' MB';
-const MOCK_DISKS = { admin: true, trim: true, physical: [{ name: 'WD PC SN5000S SDEQNSJ-1T00', media: 'SSD', bus: 'NVMe', size: 1024209543168, health: 'Healthy', fw: '34230100', temp: 41, tempMax: 70, wear: 2, hours: 1204, starts: 412, readErr: 0, writeErr: 0, smart: true }],
+const MOCK_DISKS = { admin: true, trim: true, physical: [{ name: 'WD PC SN5000S SDEQNSJ-1T00', media: 'SSD', bus: 'NVMe', size: 1024209543168, health: 'Healthy', fw: '34230100', temp: 41, tempLimit: 84, wear: 2, hours: 1204, starts: 412, written: 18.4e12, spare: 100, mediaErr: 0, smart: true, src: 'nvme' },
+    { id: 1, name: 'Kingston DataTraveler 3.0', media: 'Unspecified', bus: 'USB', size: 30943995904, health: 'Healthy', smart: false, noSmart: true }],
   volumes: [{ disk: 0, letter: 'C', type: 'Basic', size: 1023141740544, hidden: false, fs: 'NTFS', free: 382796140544 }, { disk: 0, letter: '', type: 'Recovery', size: 943718400, hidden: true, fs: 'NTFS', free: null }, { disk: 0, letter: '', type: 'System', size: 104857600, hidden: true, fs: '', free: null }] };
 R.disks = (el, t) => {
   el.innerHTML = `<div class="grid g-disk">
@@ -438,16 +454,21 @@ R.disks = (el, t) => {
     const okOf = x => (x.health || '').toLowerCase() === 'healthy';
     const card = (x, i) => {
       const ok = okOf(x), title = many ? `<p class="dname">${esc(short(x.name) || _t('Disk {n}', { n: x.id ?? i }))}${String(x.id) === String(sysNo) ? ` <em>${_t('system')}</em>` : ''}</p>` : '';
-      if (!x.smart) return `<div class="dcard">${title}<div class="health-big">${ring('dRing' + i, ok ? 'var(--ok)' : 'var(--warn)')}<div><b>${ok ? _t('Good') : esc(_t(x.health || 'Unknown'))}</b><span>${_t('According to Windows. SMART details need administrator mode.')}</span></div></div></div>`;
-      const life = nil(x.wear) ? null : 100 - x.wear;
+      /* a drive that keeps no SMART data (USB flash drives, memory cards): Windows' own status, and no made-up 0 °C or
+         "100% of its lifespan left" (issue #28) */
+      if (x.noSmart) return `<div class="dcard">${title}<div class="health-big">${ring('dRing' + i, ok ? 'var(--ok)' : 'var(--warn)')}<div><b>${ok ? _t('Good') : esc(_t(x.health || 'Unknown'))}</b><span>${_t('According to Windows. This drive does not report SMART data (temperature, wear), which is normal for USB flash drives and memory cards.')}</span></div></div></div>`;
+      if (!x.smart) return `<div class="dcard">${title}<div class="health-big">${ring('dRing' + i, ok ? 'var(--ok)' : 'var(--warn)')}<div><b>${ok ? _t('Good') : esc(_t(x.health || 'Unknown'))}</b><span>${d.admin ? _t('According to Windows. Its SMART data (temperature, wear) could not be read.') : _t('According to Windows. SMART details need administrator mode.')}</span></div></div></div>`;
+      const life = nil(x.wear) ? null : Math.max(0, 100 - x.wear);
+      const temp = nil(x.temp) ? null : x.tempLimit ? _t('{t} °C, warning at {max} °C', { t: x.temp, max: x.tempLimit }) : x.tempMax ? _t('{t} °C, max {max} °C', { t: x.temp, max: x.tempMax }) : `${x.temp} °C`;
       return `<div class="dcard">${title}<div class="health-big">${ring('dRing' + i, ok ? 'var(--ok)' : 'var(--warn)')}<div><b>${ok ? _t('Good') : esc(_t(x.health || 'Unknown'))}</b><span>${life == null ? _t('The disk reports no errors.') : _t('{n}% of its lifespan left.', { n: life })}</span></div></div>
       <dl class="spec">${[[_t('Life used'), nil(x.wear) ? null : x.wear + PCT_SP + '%'], [_t('Power-on hours'), nil(x.hours) ? null : fmtInt(x.hours) + ' h'], [_t('Power cycles'), nil(x.starts) ? null : fmtInt(x.starts)],
-        [_t('Temperature'), nil(x.temp) ? null : x.tempMax ? _t('{t} °C, max {max} °C', { t: x.temp, max: x.tempMax }) : `${x.temp} °C`], [_t('Read errors'), nil(x.readErr) ? null : fmtInt(x.readErr)], [_t('Write errors'), nil(x.writeErr) ? null : fmtInt(x.writeErr)]]
+        [_t('Temperature'), temp], [_t('Data written'), nil(x.written) ? null : gb(x.written)], [_t('Spare blocks'), nil(x.spare) ? null : x.spare + PCT_SP + '%'],
+        [_t('Media errors'), nil(x.mediaErr) ? null : fmtInt(x.mediaErr)], [_t('Read errors'), nil(x.readErr) ? null : fmtInt(x.readErr)], [_t('Write errors'), nil(x.writeErr) ? null : fmtInt(x.writeErr)]]
         .filter(y => y[1] != null).map(([a, b]) => `<dt>${a}</dt><dd>${b}</dd>`).join('') || `<dt>SMART</dt><dd>${_t('no manufacturer data')}</dd>`}</dl></div>`;
     };
     hd.innerHTML = (phys.length ? phys.map(card).join('') : `<p class="mnote">${_t('Could not read the disk.')}</p>`)
-      + (phys.some(x => !x.smart) ? `<button class="btn sec sm" data-act="admin">${ic('shield')}${_t('See SMART details')}</button>` : '');
-    phys.forEach((x, i) => { const ok = okOf(x); arc(t, S(el, 'dRing' + i), () => ok ? (nil(x.wear) ? .96 : 1 - x.wear / 100) : .5, 100.5, 100.5); });
+      + (!d.admin && phys.some(x => !x.smart && !x.noSmart) ? `<button class="btn sec sm" data-act="admin">${ic('shield')}${_t('See SMART details')}</button>` : '');
+    phys.forEach((x, i) => { const ok = okOf(x); arc(t, S(el, 'dRing' + i), () => ok ? (nil(x.wear) ? .96 : Math.max(0, 1 - x.wear / 100)) : .5, 100.5, 100.5); });
     refresh(t);
     const vols = vAll.filter(v => v.size > 50e6);
     const vName = v => v.letter && v.letter.trim() && v.letter !== '\u0000' ? v.letter + ':' : ({ Recovery: _tc('Recovery'), System: _t('EFI boot'), Reserved: _tc('Reserved') }[v.type] || v.type || _t('Partition'));
@@ -499,8 +520,9 @@ R.network = (el, t) => {
   const DNSN = { auto: _t('Automatic'), cloudflare: 'Cloudflare', google: 'Google' };
   const DNST = { auto: ip => ip ? _t('Uses the one your router provides ({ip}).', { ip }) : _t('Uses the one your router provides.'), cloudflare: () => _t('{a} and {b}. Fast, and it does not log what you visit.', { a: '1.1.1.1', b: '1.0.0.1' }), google: () => _t('{a} and {b}. Very reliable worldwide.', { a: '8.8.8.8', b: '8.8.4.4' }) };
   const setSeg = v => { $$('button', seg).forEach(x => x.classList.toggle('on', x.dataset.v === v)); SH.placeSeg(seg); const p = S(el, 'nDnsTxt'); p.textContent = DNST[v](adapter && adapter.gw && adapter.gw[0]); };
-  load('net', 'network').then(d => {
-    d = d === undefined ? MOCK_NET : d; if (!d) return;
+  const fillNet = () => load('net', 'network').then(d => {
+    d = d === undefined ? MOCK_NET : d;
+    if (!d) { S(el, 'nConn').innerHTML = errState('network'); S(el, 'nDnsTxt').textContent = ''; return; }   /* never skeletons forever */
     adapter = (d.adapters || []).find(a => !a.virtual) || (d.adapters || [])[0] || null; const w = d.wifi || {};
     seg.dataset.adapter = adapter ? adapter.alias : '';  /* read by the administrator relaunch ('monitor.dns') */
     S(el, 'nAd').textContent = adapter ? short(adapter.desc) : _t('offline');
@@ -531,6 +553,7 @@ R.network = (el, t) => {
         b.parentElement.classList.toggle('ok', x === best); b.closest('.dnsr').classList.toggle('best', x === best); });
     });
   });
+  fillNet(); RETRY.network = () => { delete cache.net; S(el, 'nConn').innerHTML = '<div class="sk" style="height:44px"></div><div class="sk" style="height:140px;margin-top:12px"></div>'; fillNet(); };
   seg.addEventListener('click', e => {
     const b = e.target.closest('button'); if (!b || b.classList.contains('on')) return;
     const again = { action: 'monitor.dns', args: { v: b.dataset.v, adapter: adapter ? adapter.alias : '' } };
@@ -795,12 +818,20 @@ R.health = (el, t) => {
     if (nil(v.uptime)) return; const b = new Date(Date.now() - v.uptime * 1000);
     S(el, 'hBoot').textContent = b.toLocaleString(LOCALE, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
     const at = ts => _t('at {time}', { time: new Date(ts || Date.now()).toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' }) });
-    S(el, 'hMcA').textContent = MAXT.cpu == null ? (REAL() ? (SH.state.admin ? _t('not available') : _t('admin mode only')) : '') : at(MAXT.cpuAt);
+    /* the processor's temperature needs no administrator mode (ACPI zone counter or a hardware monitor): "admin mode
+       only" sent the user to administrator mode for a temperature that was still missing there */
+    S(el, 'hMcA').textContent = MAXT.cpu == null ? (REAL() ? _t('not available') : '') : at(MAXT.cpuAt);
+    S(el, 'hMcA').title = MAXT.cpu == null && REAL() ? why.cpuTemp() : '';
     S(el, 'hMgA').textContent = MAXT.gpu == null ? '' : at(MAXT.gpuAt);
   });
   num(t, S(el, 'hMc'), () => MAXT.cpu); num(t, S(el, 'hMg'), () => MAXT.gpu);
-  load('health', 'health').then(d => {
-    d = d === undefined ? MOCK_HEALTH : d; if (!d) return;
+  const fillH = () => load('health', 'health').then(d => {
+    d = d === undefined ? MOCK_HEALTH : d;
+    if (!d) {   /* the engine failed: an error with Try again instead of skeletons forever (and the loading sound with them) */
+      const tp = S(el, 'hTop'); tp.classList.add('warn'); tp.firstElementChild.outerHTML = `<span class="warnmark">${ic('alert')}</span>`; $('.okt h3', tp).textContent = _t("Couldn't read from Windows");
+      S(el, 'hDevs').innerHTML = errState('health'); S(el, 'hErr').innerHTML = ''; S(el, 'hEv').innerHTML = '';
+      return;
+    }
     const errs = d.errors || [], total = (d.classes || []).reduce((s, c) => s + c.n, 0);
     const top = S(el, 'hTop'); const ok = !errs.length;
     top.classList.toggle('warn', !ok);
@@ -822,6 +853,7 @@ R.health = (el, t) => {
     refresh(t);
     $$('#hDevs .dv, #hEv .evt, #hErr .row', el).forEach((x, i) => anim(x, [{ opacity: 0, transform: 'translate3d(0,6px,0)' }, { opacity: 1, transform: 'none' }], { d: 360, delay: Math.min(i, 14) * 25, keep: true }));
   });
+  fillH(); RETRY.health = () => { delete cache.health; $('.okt h3', S(el, 'hTop')).textContent = _t('Checking the system…'); S(el, 'hDevs').innerHTML = '<div class="sk" style="height:180px"></div>'; fillH(); };
 };
 
 /* ---------- loop ---------- */
@@ -872,6 +904,7 @@ SH.module({
     });
     el.addEventListener('click', e => {
       const g = e.target.closest('[data-goto]'); if (g) { SH.go(ID, { tab: g.dataset.goto }); return; }
+      const rt = e.target.closest('[data-retry]'); if (rt) { const f = RETRY[rt.dataset.retry]; if (f) { SH.sound('refresh'); f(); } return; }
       const a = e.target.closest('[data-act]'); if (!a) return;
       if (a.dataset.act === 'storage') SH.go('storage', { tab: 'map' });
       if (a.dataset.act === 'drivers') SH.go('drivers', { tab: 'updates' });

@@ -25,6 +25,7 @@ import winreg
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 
+from .. import settings as _settings
 from ..i18n import language, tr
 from .optimizer import USER_DATA, _admin, _need_admin, user_needs_admin
 from .optimizer import open_location as _open_location
@@ -36,7 +37,8 @@ from .removal.registry import V32, V64
 from .removal.safety import image_path
 
 EXPORTS = {"cached", "permissions", "perm_live", "tracking_read", "tracking_set", "history", "undo", "network",
-           "fix", "persist_set", "icons", "open_location", "open_uri"}
+           "fix", "persist_set", "icons", "open_location", "open_uri", "trust_add", "trust_remove", "trust_restore",
+           "trust_list", "trust_ident", "refresh_idents"}
 JOBS = {"protection", "persistence", "perm_details", "quick_scan"}
 
 DATA = os.path.join(os.path.dirname(USER_DATA), "privacy")
@@ -121,8 +123,30 @@ def cached():
         c = _read_json(_cache_file(), {}) or {}
     # the saved findings hold text in the language they were measured in: only show them in that same language
     c = {k: v for k, v in c.items() if isinstance(v, dict) and v.get("lang") == language()}
+    # the trust list may have changed since that check (Settings, an imported settings file): every view agrees with it
+    p = c.get("persistence")
+    if isinstance(p.get("data") if p else None, dict):
+        try:
+            _settle(p["data"], _trusted())
+        except Exception:
+            pass
+        # flagged items without what Mark as safe binds to now: the page asks refresh_idents for them, quietly
+        if _stale_idents(p["data"]):
+            p["data"]["identStale"] = True
     c["admin"] = _admin()
     return c
+
+
+def _cache_update(area, data):
+    """Saves a changed copy of an area's last result, keeping the date of the check it came from."""
+    with _CACHE_LOCK:
+        c = _read_json(_cache_file(), {}) or {}
+        old = c.get(area) if isinstance(c.get(area), dict) else {}
+        c[area] = {"t": old.get("t") or time.time(), "data": data, "lang": old.get("lang") or language()}
+        try:
+            _write_json(_cache_file(), c)
+        except OSError:
+            pass
 
 
 # =============================================================== score and findings (pure)
@@ -922,7 +946,7 @@ def defender_normal(mode):
     """Defender is the active antivirus ("Normal"; Windows has been seen writing it in its own language, "ejecución
     normal" on a Spanish Windows), not passive, off or not running."""
     m = str(mode or "").strip().lower()
-    return "normal" in m and "passive" not in m and "pasiv" not in m
+    return "normal" in m and "passive" not in m and "pasiv" not in m and "пассив" not in m
 
 
 def protection(job):
@@ -1421,25 +1445,41 @@ _SUSP_ARGS = re.compile(r"(?:^|\s)-(?:e|en|enc|encodedcommand)\s|frombase64strin
 _WRITABLE = ("\\appdata\\", "\\users\\public\\", "\\programdata\\", "\\downloads\\")
 
 
-def assess(exe, args="", sig=None, signer="", company="", missing=False):
-    """Risk hint of something that starts by itself: (low|medium|high, [reasons]). Pure: no disk access."""
+def assess(exe, args="", sig=None, signer="", company="", missing=False, script=None):
+    """Risk hint of something that starts by itself: (low|medium|high, [reasons]). Pure: no disk access.
+    script: what a launcher (powershell.exe, cmd.exe, wscript.exe...) runs, from _script_info: then the reasons speak
+    of the script (its place and its signature), and the launcher's own Microsoft signature lowers nothing."""
     why, pts = [], 0
     lo = (exe or "").lower().replace("/", "\\")
     base = os.path.basename(lo)
-    lol = base in _LOLBINS
-    if missing:
+    sk = (script or {}).get("kind")
+    spath = (script or {}).get("path") or ""
+    lol = base in _LOLBINS or bool(script)
+    if missing or sk == "missing":
         pts += 2
         why.append(tr("Points to a file that no longer exists"))
     if lol:
         pts += 2
-        why.append(tr("Runs a script or Windows tool, not a program of its own"))
+        app = script.get("app") if script else ""
+        if sk in ("file", "missing", "unknown") and spath:
+            nm = os.path.basename(spath.replace("/", "\\"))
+            why.append(tr("Runs the script {name} through {app}", name=nm, app=app) if nm.lower().endswith(_SCRIPT_EXT)
+                       else tr("Runs {name} through {app}", name=nm, app=app))
+        elif sk == "remote":
+            pts += 2
+            why.append(tr("Runs something from the internet through {app}", app=app))
+        elif sk == "inline":
+            why.append(tr("Runs a command through {app}, with no script file", app=app))
+        else:
+            why.append(tr("Runs a script or Windows tool, not a program of its own"))
     if args and _SUSP_ARGS.search(args):
         pts += 2 if lol else 1
         why.append(tr("Hidden, encoded or downloaded command"))
-    if "\\temp\\" in lo or "\\tmp\\" in lo:
+    places = [lo] + ([spath.lower().replace("/", "\\")] if spath else [])
+    if any("\\temp\\" in x or "\\tmp\\" in x for x in places):
         pts += 2
         why.append(tr("Runs from a temporary folder"))
-    elif any(w in lo for w in _WRITABLE) and "\\programdata\\microsoft\\" not in lo:
+    elif any(any(w in x for w in _WRITABLE) and "\\programdata\\microsoft\\" not in x for x in places):
         pts += 1
         why.append(tr("Runs from a folder any program can write to"))
     s = (sig or "").lower()
@@ -1449,12 +1489,400 @@ def assess(exe, args="", sig=None, signer="", company="", missing=False):
     elif s in ("hashmismatch", "nottrusted", "incompatible", "unknownerror"):
         pts += 3
         why.append(tr("Its digital signature is not valid"))
+    if script:
+        ss = script.get("sig")
+        if sk == "file" and ss == "unsigned":
+            pts += 1
+            why.append(tr("The script is not digitally signed"))
+        elif sk == "file" and ss == "invalid":
+            pts += 3
+            why.append(tr("The script's digital signature is not valid"))
+        if sk == "file" and ss == "valid":
+            pts = max(0, pts - 2)
+        return ("high" if pts >= 4 else "medium" if pts >= 2 else "low"), why
     if not missing and not signer and not company and s != "valid":
         pts += 1
         why.append(tr("Unknown publisher"))
     if s == "valid" and not lol:
         pts = max(0, pts - 2)
     return ("high" if pts >= 4 else "medium" if pts >= 2 else "low"), why
+
+
+# =============================================================== what a launcher really runs
+# A task or a Run entry that starts powershell.exe, cmd.exe, wscript.exe, rundll32.exe... runs something else: the
+# launcher is Windows' own file (signed by Microsoft), the script or the DLL it is given is what matters. launch()
+# reads the command line the way each launcher does and names that file, or says that it is a command written into
+# the entry (inline), something from the internet (remote), a file that is gone (missing) or a name it can't place
+# (unknown: a relative path, a file found only from the task's own folder). It reads nothing but file names.
+_LAUNCH_APP = {"powershell.exe": "PowerShell", "pwsh.exe": "PowerShell", "cmd.exe": "cmd", "wscript.exe": "Windows Script Host",
+               "cscript.exe": "Windows Script Host", "mshta.exe": "mshta", "rundll32.exe": "rundll32", "regsvr32.exe": "regsvr32",
+               "py.exe": "Python", "pyw.exe": "Python", "node.exe": "Node.js", "java.exe": "Java", "javaw.exe": "Java",
+               "conhost.exe": "conhost", "explorer.exe": "Explorer", "msbuild.exe": "MSBuild", "installutil.exe": "InstallUtil",
+               "regasm.exe": "RegAsm", "regsvcs.exe": "RegSvcs"}
+_PY_EXE = re.compile(r"^pythonw?(\d+(\.\d+)*)?\.exe$")
+_SCRIPT_EXT = (".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".hta", ".py",
+               ".pyw", ".jar", ".sct")
+_REMOTE = re.compile(r"^(?:https?|ftps?)://", re.I)
+_INLINE_URI = ("javascript:", "vbscript:", "about:")
+# rundll32 entry points that only start what they are given (a program, a file or a web address)
+_RUNDLL_LAUNCH = {("shell32.dll", "shellexec_rundll"), ("shell32.dll", "shellexec_rundlla"), ("shell32.dll", "shellexec_rundllw"),
+                  ("url.dll", "fileprotocolhandler"), ("url.dll", "openurl"), ("url.dll", "openurla"), ("zipfldr.dll", "routethecall"),
+                  ("ieframe.dll", "openurl"), ("shdocvw.dll", "openurl"), ("advpack.dll", "registerocx"), ("pcwutl.dll", "launchapplication")}
+# PowerShell's parameters (powershell.exe and pwsh.exe accept any unambiguous prefix; these short forms come first)
+_PS_SHORT = {"c": "command", "f": "file", "e": "encodedcommand", "ec": "encodedcommand", "en": "encodedcommand",
+             "ep": "executionpolicy", "ex": "executionpolicy", "exec": "executionpolicy", "w": "windowstyle", "v": "version",
+             "nop": "noprofile", "noni": "noninteractive", "noe": "noexit", "nol": "nologo", "cwa": "commandwithargs",
+             "wd": "workingdirectory", "if": "inputformat", "of": "outputformat", "o": "outputformat", "i": "inputformat",
+             "l": "login", "s": "sta", "m": "mta", "ea": "encodedarguments"}
+_PS_PARAMS = ("command", "file", "encodedcommand", "executionpolicy", "windowstyle", "version", "noprofile", "noninteractive",
+              "noexit", "nologo", "commandwithargs", "workingdirectory", "inputformat", "outputformat", "configurationname",
+              "configurationfile", "psconsolefile", "custompipename", "settingsfile", "encodedarguments", "login", "sta", "mta",
+              "interactive", "noprofileloadtime", "help")
+_PS_VALUE = {"executionpolicy", "windowstyle", "version", "workingdirectory", "inputformat", "outputformat", "configurationname",
+             "configurationfile", "psconsolefile", "custompipename", "settingsfile", "encodedarguments"}
+_MAX_DEPTH = 4
+
+
+def _argv(s):
+    """A Windows command line split the way programs read it (CommandLineToArgvW's rules): [(arg, start, end)], with
+    each argument's place in s so the rest of the line can be taken as it is."""
+    out, i, n = [], 0, len(s)
+    while True:
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            return out
+        start, buf, q = i, [], False
+        while i < n and (q or s[i] not in " \t"):
+            c = s[i]
+            if c == "\\":
+                j = i
+                while j < n and s[j] == "\\":
+                    j += 1
+                if j < n and s[j] == '"':
+                    buf.append("\\" * ((j - i) // 2))
+                    if (j - i) % 2:
+                        buf.append('"')
+                        j += 1
+                    i = j
+                    continue
+                buf.append(s[i:j])
+                i = j
+                continue
+            if c == '"':
+                if q and i + 1 < n and s[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                q = not q
+                i += 1
+                continue
+            buf.append(c)
+            i += 1
+        out.append(("".join(buf), start, i))
+
+
+def _launcher_app(path):
+    """The name of the launcher a path is ("PowerShell", "cmd"...), or None for any other program."""
+    b = os.path.basename(str(path or "").strip().strip('"').replace("/", "\\")).lower()
+    if b and "." not in b:
+        b += ".exe"
+    return _LAUNCH_APP.get(b) or ("Python" if _PY_EXE.match(b) else None)
+
+
+def _sys_dirs():
+    win = os.environ.get("SystemRoot", r"C:\Windows")
+    return (os.path.join(win, "System32"), win, os.path.join(win, "System32", "WindowsPowerShell", "v1.0"))
+
+
+def _bare(name, which=False):
+    """A bare file name (shell32.dll, powershell) placed in Windows' own folders (or through PATH, for a launcher), or
+    None."""
+    for d in _sys_dirs():
+        for cand in ((name,) if os.path.splitext(name)[1] else (name + ".exe",)):
+            p = os.path.join(d, cand)
+            if os.path.isfile(p):
+                return p
+    if which:
+        p = shutil.which(name)
+        if p and os.path.isabs(p):
+            return p
+    return None
+
+
+def _here(tok):
+    """A file named on a command line: ("file", path); ("missing", path) when an absolute path is not there;
+    ("unknown", name) for a relative name that can't be placed; ("remote", url); or ("inline", text) for code
+    (javascript:) or a word that is no file (a cmd or PowerShell command)."""
+    t = os.path.expandvars(str(tok or "").strip().strip('"').strip("'")).strip()
+    if not t:
+        return ("inline", "")
+    if _REMOTE.match(t):
+        return ("remote", t)
+    if t.lower().startswith(_INLINE_URI):
+        return ("inline", t)
+    w = t.replace("/", "\\")
+    if w.startswith("\\\\") or re.match(r"^[a-zA-Z]:\\", w):
+        return ("file", w) if os.path.isfile(w) else ("missing", w)
+    if "\\" in w:
+        return ("unknown", w)
+    found = _bare(w)
+    if found:
+        return ("file", found)
+    return ("unknown", w) if os.path.splitext(w)[1] else ("inline", t)
+
+
+def _classify(tok, rest, depth):
+    """What a command (a token and the rest of its line) runs: another launcher is followed, anything else is _here."""
+    if _launcher_app(tok) and not _REMOTE.match(tok):
+        t = os.path.expandvars(tok.strip('"'))
+        path = t if os.path.isabs(t) else (_bare(t, which=True) or t)
+        return launch(path, rest, depth + 1)
+    return _here(tok)
+
+
+def _next(line, depth):
+    """A command line given to cmd /c, conhost, explorer or a rundll32 launcher: cmd's own words in front (@, call,
+    start with its title and options) are skipped and the command is classified."""
+    toks = _argv(line)
+    i = 0
+    while i < len(toks):
+        w = toks[i][0].lstrip("@").lower()
+        if w in ("call", ""):
+            i += 1
+            continue
+        if w == "start":
+            i += 1
+            if i < len(toks) and line[toks[i][1]:toks[i][1] + 1] == '"':
+                i += 1                                   # start's first quoted argument is the window's title
+            while i < len(toks) and toks[i][0].startswith("/"):
+                i += 2 if toks[i][0].lower() in ("/d", "/node", "/affinity") else 1
+            continue
+        break
+    if i >= len(toks):
+        return ("inline", line)
+    return _classify(toks[i][0].lstrip("@"), line[toks[i][2]:].strip(), depth)
+
+
+def _p_powershell(args, depth, pwsh):
+    toks = _argv(args)
+    i = 0
+    while i < len(toks):
+        tok, start, end = toks[i]
+        if not tok.startswith(("-", "/")) or len(tok) < 2:
+            # a bare first argument: a command for powershell.exe, a script file for pwsh
+            return _here(tok) if pwsh else _ps_command(args[start:], depth)
+        n = tok.lstrip("-/").lower().split(":", 1)[0]
+        name = _PS_SHORT.get(n) or next((p for p in _PS_PARAMS if p.startswith(n)), None)
+        if name == "file":
+            return _here(toks[i + 1][0]) if i + 1 < len(toks) else ("inline", args)
+        if name == "command":
+            rest = args[end:].strip()
+            return ("inline", args) if rest in ("", "-") else _ps_command(rest, depth)
+        if name in ("encodedcommand", "commandwithargs"):
+            return ("inline", args)
+        i += 2 if name in _PS_VALUE and ":" not in tok else 1
+    return ("inline", args)
+
+
+def _ps_command(text, depth):
+    """-Command's text: a script it calls first (& 'C:\\x.ps1' ..., C:\\x.ps1; ..., another launcher) or inline code."""
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"' and s.count('"') == 2:
+        s = s[1:-1].strip()
+    s = re.sub(r"^[&.]\s*", "", s)
+    m = re.match(r"""^(?:'((?:[^']|'')*)'|"([^"]*)"|([^\s;|&]+))(.*)$""", s, re.S)
+    if not m:
+        return ("inline", text)
+    tok = m.group(1).replace("''", "'") if m.group(1) is not None else m.group(2) if m.group(2) is not None else m.group(3)
+    lo = tok.lower()
+    if _launcher_app(tok) and not _REMOTE.match(tok):
+        return _classify(tok, m.group(4).strip(), depth)
+    if lo.endswith(_SCRIPT_EXT) or re.match(r"^[a-z]:[\\/]|^\\\\", lo):
+        return _here(tok)
+    return ("inline", text)
+
+
+def _p_cmd(args, depth):
+    for tok, _, end in _argv(args):
+        lo = tok.lower()
+        if lo in ("/c", "/k", "/r"):
+            rest = args[end:].strip()
+            if rest.startswith('"') and rest.endswith('"') and rest.count('"') > 2:
+                rest = rest[1:-1]                        # cmd's rule: the outer quotes of the whole command go
+            return _next(rest, depth) if rest else ("inline", args)
+        if not lo.startswith("/"):
+            break
+    return ("inline", args)
+
+
+def _p_first(args, skip=("/", "-")):
+    """The first argument that is not an option (options start with one of skip), as (arg, start) or None."""
+    for tok, start, _ in _argv(args):
+        if tok.startswith(skip) and len(tok) > 1:
+            continue
+        return tok, start
+    return None
+
+
+def _p_rundll32(args, depth):
+    toks = _argv(args)
+    if not toks:
+        return ("inline", args)
+    first, rest = toks[0][0], args[toks[0][2]:]
+    if first.lower().startswith(_INLINE_URI):
+        return ("inline", args)
+    if "," in first:
+        dll, entry = first.split(",", 1)
+    elif len(toks) > 1 and toks[1][0].startswith(","):
+        dll, entry, rest = first, toks[1][0][1:], args[toks[1][2]:]
+    else:
+        dll, entry = first, ""
+    b = os.path.basename(dll.replace("/", "\\")).lower()
+    if b and not os.path.splitext(b)[1]:
+        b += ".dll"
+    if (b, (entry.strip().split(" ") or [""])[0].lower()) in _RUNDLL_LAUNCH:
+        return _next(rest.strip(), depth) if rest.strip() else ("inline", args)
+    return _here(dll)
+
+
+def _p_regsvr32(args):
+    dll = ival = None
+    for tok, _, _ in _argv(args):
+        lo = tok.lower()
+        if lo.startswith(("/i:", "-i:")):
+            ival = tok[3:]
+        elif lo[:1] in ("/", "-") and len(lo) <= 3:
+            continue
+        elif dll is None:
+            dll = tok
+    if dll and os.path.basename(dll.replace("/", "\\")).lower() == "scrobj.dll" and ival:
+        return _here(ival)                               # the scriptlet it is told to run is what runs
+    return _here(dll) if dll else ("inline", args)
+
+
+def _p_python(args):
+    toks = _argv(args)
+    i = 0
+    while i < len(toks):
+        tok = toks[i][0]
+        if tok == "-" or (tok.startswith("-") and not tok.startswith("--") and tok[1:2] in ("c", "m")):
+            return ("inline", args)                      # -c code, -m module, - (standard input): no one file
+        if tok.startswith("-") and len(tok) > 1:
+            # Python's options that take the next argument: W (warnings), X (implementation options)
+            i += 2 if tok[1:] in ("W", "X", "-check-hash-based-pycs") else 1
+            continue
+        return _here(tok)
+    return ("inline", args)
+
+
+def _p_node(args):
+    toks = _argv(args)
+    i = 0
+    while i < len(toks):
+        tok = toks[i][0]
+        lo = tok.split("=", 1)[0]
+        if tok == "-" or (lo.startswith("-") and lo.lstrip("-") in ("e", "eval", "p", "print")):   # code on the line
+            return ("inline", args)
+        if tok.startswith("-") and len(tok) > 1:
+            i += 2 if "=" not in tok and lo in ("-r", "--require", "--import", "--loader", "--experimental-loader", "-C",
+                                                "--conditions", "--title", "--input-type", "--env-file") else 1
+            continue
+        return _here(tok)
+    return ("inline", args)
+
+
+def _p_java(args):
+    toks = _argv(args)
+    i = 0
+    while i < len(toks):
+        lo = toks[i][0].lower()
+        if lo == "-jar":
+            return _here(toks[i + 1][0]) if i + 1 < len(toks) else ("inline", args)
+        if lo in ("-cp", "-classpath", "--class-path", "-p", "--module-path", "--add-modules", "--add-opens", "--add-exports"):
+            i += 2
+            continue
+        if lo.startswith("-"):
+            i += 1
+            continue
+        break
+    return ("inline", args)                              # a class name or a module: no one file to pin down
+
+
+def _p_conhost(args, depth):
+    toks = _argv(args)
+    i = 0
+    while i < len(toks):
+        lo = toks[i][0].lower()
+        if lo.startswith("--") or lo.startswith("0x") or lo == "-forcev1":
+            i += 2 if lo in ("--width", "--height", "--signal", "--server", "--vtmode", "--feature") else 1
+            continue
+        return _next(args[toks[i][1]:], depth)
+    return ("inline", args)
+
+
+def launch(exe, args="", _depth=0):
+    """What a launcher's command line runs. None when exe is no launcher (the program itself is what runs); else
+    {"chain": [the launchers' paths, outermost first], "app": the one that runs the target, "kind": "file" | "inline" |
+    "remote" | "missing" | "unknown", "path": the file (file, missing, unknown), "url": (remote)}."""
+    app = _launcher_app(exe)
+    if not app:
+        return None
+    args = str(args or "")
+    b = os.path.basename(str(exe).strip().strip('"').replace("/", "\\")).lower()
+    if b and "." not in b:
+        b += ".exe"
+    first = None
+    if _depth >= _MAX_DEPTH:
+        r = ("inline", args)
+    elif b in ("powershell.exe", "pwsh.exe"):
+        r = _p_powershell(args, _depth, b == "pwsh.exe")
+    elif b == "cmd.exe":
+        r = _p_cmd(args, _depth)
+    elif b == "rundll32.exe":
+        r = _p_rundll32(args, _depth)
+    elif b == "regsvr32.exe":
+        r = _p_regsvr32(args)
+    elif app == "Python":
+        r = _p_python(args)
+    elif b == "node.exe":
+        r = _p_node(args)
+    elif b in ("java.exe", "javaw.exe"):
+        r = _p_java(args)
+    elif b == "conhost.exe":
+        r = _p_conhost(args, _depth)
+    elif b == "explorer.exe":
+        first = _p_first(args, skip=("/",))
+        r = _next(args[first[1]:], _depth) if first else ("inline", args)
+    else:   # wscript, cscript (options start with //), mshta, msbuild, installutil, regasm, regsvcs: the first argument
+        first = _p_first(args, skip=("//",) if b in ("wscript.exe", "cscript.exe") else ("/", "-"))
+        r = _here(first[0]) if first else ("inline", args) if b == "mshta.exe" else ("unknown", "")
+    if isinstance(r, dict):
+        r["chain"] = [exe] + r["chain"]
+        return r
+    kind, val = r
+    d = {"chain": [exe], "app": app, "kind": kind}
+    if kind in ("file", "missing", "unknown"):
+        d["path"] = val
+    elif kind == "remote":
+        d["url"] = val[:2048]
+    return d
+
+
+def _script_info(L, sigs):
+    """What an item's row and its risk say about a launcher's target: {kind, app, path?, url?, sig?, signer?}."""
+    s = {"kind": L["kind"], "app": L["app"]}
+    if L.get("path"):
+        s["path"] = L["path"]
+    if L.get("url"):
+        s["url"] = L["url"]
+    g = sigs.get(L["path"]) if L["kind"] == "file" else None
+    if g:
+        # a .bat, a .py or a .jar can't carry a signature (Windows answers UnknownError): not signed, not "invalid"
+        st = g.get("st") or ""
+        s["sig"] = "valid" if st == "Valid" else "unsigned" if st in ("NotSigned", "NotSupportedFileFormat", "UnknownError", "") else "invalid"
+        s["signer"] = (g.get("signer") or "") if st == "Valid" else ""
+    return s
 
 
 def _sig_cache_file():
@@ -1813,7 +2241,11 @@ def persistence(job):
         exe = _resolve_exe(os.path.expandvars((exe or "").strip('"')))
         in_ms = t["path"].lower().startswith("\\microsoft\\")
         if in_ms and (not exe or paths.is_within(exe, win)):
-            continue
+            # Windows' own tasks run Windows' own files; one of them that has powershell.exe, cmd.exe... run a script
+            # from anywhere else (a user's folder) is not Windows' own, whatever program it starts
+            L = launch(exe, args) if exe else None
+            if not (L and L["kind"] in ("file", "missing") and not _system_place(L["path"])):
+                continue
         task_rows.append((t, exe, args or "", in_ms))
     job.progress(.2, tr("Reading services…"))
     svc_rows = []
@@ -1830,9 +2262,11 @@ def persistence(job):
             if not dll:
                 continue
             exe = os.path.expandvars(str(dll))
-        if paths.is_within(exe, win) and "microsoft" in (startup.file_company(exe) or "").lower():
+        # a service that is a launcher (cmd.exe /c ...) runs what its command line says: its arguments are kept
+        args = _split_cmd(s.get("image") or "")[1] if _launcher_app(exe) else ""
+        if paths.is_within(exe, win) and "microsoft" in (startup.file_company(exe) or "").lower() and not args:
             continue
-        svc_rows.append((s, exe))
+        svc_rows.append((s, exe, args))
     job.progress(.32, tr("Reading the registry…"))
     run_rows = []
     for r in _run_entries(me):
@@ -1840,22 +2274,31 @@ def persistence(job):
         run_rows.append((r, _resolve_exe(exe), args))
     hooks = _hooks()
     job.progress(.42, tr("Checking digital signatures…"))
-    files = [e for _, e, _, _ in task_rows] + [e for _, e in svc_rows] + [e for _, e, _ in run_rows] + \
-            [_resolve_exe(_split_cmd(h["cmd"])[0]) for h in hooks]
+    hook_rows = [(h, *_split_cmd(h["cmd"])) for h in hooks]
+    hook_rows = [(h, _resolve_exe(exe), args) for h, exe, args in hook_rows]
+    rows = [(e, a) for _, e, a, _ in task_rows] + [(e, a) for _, e, a in svc_rows] + [(e, a) for _, e, a in run_rows] + \
+           [(e, a) for _, e, a in hook_rows]
+    launches = {(e, a): launch(e, a) for e, a in rows if e}     # what each launcher really runs (its script)
+    files = [e for e, _ in rows] + [L["path"] for L in launches.values() if L and L["kind"] == "file"]
     sigs = _signatures([f for f in files if f and os.path.isabs(f)])
 
     def entry(kind, rid, name, exe, args, where, extra=None, base_pts=0, base_why=None):
         sig = sigs.get(exe)
         miss = bool(exe) and os.path.isabs(exe) and not os.path.exists(exe)
         comp = startup.file_company(exe) if exe and os.path.isfile(exe) else ""
-        risk, why = assess(exe, args, (sig or {}).get("st"), (sig or {}).get("signer"), comp, miss)
+        L = launches.get((exe, args))
+        scr = _script_info(L, sigs) if L else None
+        risk, why = assess(exe, args, (sig or {}).get("st"), (sig or {}).get("signer"), comp, miss, script=scr)
         if base_pts:
             why = (base_why or []) + why
             risk = "high" if base_pts >= 4 or risk != "low" else "medium"
         st = (sig or {}).get("st")
         e = {"id": rid, "kind": kind, "name": name, "exe": exe, "cmd": (f'"{exe}" {args}'.strip() if exe else args), "where": where,
              "pub": (sig or {}).get("signer") or comp, "sig": None if miss or not st else {"Valid": "valid", "NotSigned": "unsigned"}.get(st, "invalid"),
-             "missing": miss, "risk": risk, "why": why, "on": True, "can": None}
+             "missing": miss, "risk": risk, "why": why, "on": True, "can": None,
+             "signer": (sig or {}).get("signer") or "" if st == "Valid" else ""}
+        if scr:
+            _put_script(e, scr)
         e.update(extra or {})
         return e
 
@@ -1863,12 +2306,14 @@ def persistence(job):
     for t, exe, args, in_ms in task_rows:
         trig = tr("At sign-in") if t.get("logon") else tr("At startup") if t.get("boot") else tr("On a schedule or event")
         e = entry("task", "task|" + t["path"], t["name"], exe, args, t["path"], {"trigger": trig, "on": t.get("enabled", True), "can": "task"})
-        if in_ms and not _ms(sigs.get(exe)):
+        L = launches.get((exe, args))
+        probe = (L["path"] if L["kind"] == "file" else None) if L else exe   # whose signature says it is Windows'
+        if in_ms and not (probe and _ms(sigs.get(probe))):
             e["why"].insert(0, tr("Hides among Windows' own tasks"))
             e["risk"] = "high" if e["risk"] != "low" else "medium"
         items.append(e)
-    for s, exe in svc_rows:
-        items.append(entry("service", "service|" + s["name"], _display(s.get("display")) or s["name"], exe, "", s["name"], {"trigger": tr("At startup")}))
+    for s, exe, args in svc_rows:
+        items.append(entry("service", "service|" + s["name"], _display(s.get("display")) or s["name"], exe, args, s["name"], {"trigger": tr("At startup")}))
     for r, exe, args in run_rows:
         normal = r["kind"] == "run" and (r["hive"] == "HKLM" or r["sid"] == me)
         hive = "HKLM" if r["hive"] == "HKLM" else ("HKCU" if r["sid"] == me else f"HKU\\{r['sid']}")
@@ -1892,9 +2337,8 @@ def persistence(job):
         if normal and e["risk"] == "low":
             continue  # already in Task Manager > Startup apps and nothing odd about it
         items.append(e)
-    for h in hooks:
-        exe, args = _split_cmd(h["cmd"])
-        items.append(entry("hook", "hook|" + h["where"] + "|" + h["name"], h["name"], _resolve_exe(exe), args, h["where"],
+    for h, exe, args in hook_rows:
+        items.append(entry("hook", "hook|" + h["where"] + "|" + h["name"], h["name"], exe, args, h["where"],
                            {"trigger": h["why0"]}, base_pts=h["pts"], base_why=[h["why0"]]))
     job.progress(.85, tr("Reading browser extensions…"))
     try:
@@ -1907,11 +2351,14 @@ def persistence(job):
                       "where": x["browser"] + (f" · {x['profile']}" if x["profile"] else ""), "browser": x["browser"],
                       "pub": "", "sig": None, "missing": False, "risk": risk, "why": why, "on": x["on"], "can": None,
                       "perms": x["perms"][:24], "store": x["store"], "path": x["path"], "icon": x["icon"], "version": x["version"]})
-    rank = {"high": 0, "medium": 1, "low": 2}
-    items.sort(key=lambda e: (rank[e["risk"]], e["kind"], (e["name"] or "").lower()))
+    # what "Mark as safe" would bind to, for everything that gets a warning (only those are hashed, and the hashes are
+    # cached by path, size and date)
+    for e in items:
+        if e["risk"] != "low":
+            e["ident"], e["identV"] = identity(e), IDENT_V
     res = {"items": items, "admin": _admin(), "hooksOk": not hooks,
            "counts": {k: sum(1 for e in items if e["kind"] == k) for k in ("task", "service", "run", "hook", "ext")}}
-    res["findings"], res["passed"] = persist_findings(items, not hooks)
+    _settle(res, _trusted(), sort=True)
     job.progress(1, tr("Done"))
     _cache_put("persistence", res)
     return res
@@ -1926,16 +2373,487 @@ def persist_findings(items, hooks_ok=True):
                          tr("{n} things start by themselves and look suspicious", n=len(hi)) if len(hi) != 1 else
                          tr("1 thing starts by itself and looks suspicious"),
                          name_list([e["name"] for e in hi]) + ". " + tr("Check what they are; you can disable them and undo it later.")))
+        F[-1]["items"] = [e["id"] for e in hi]
     if med:
         F.append(finding("persist-med", "persistence", "info", min(6, len(med)),
                          tr("{n} auto-starts worth a look", n=len(med)) if len(med) != 1 else tr("1 auto-start worth a look"),
                          name_list([e["name"] for e in med]) + ". " +
                          tr("Usually harmless, but they're unsigned, run scripts or have broad access.")))
+        F[-1]["items"] = [e["id"] for e in med]
     if not hi:
         ok.append(tr("Nothing suspicious starts by itself"))
     if hooks_ok:
         ok.append(tr("Sign-in and program launch hooks at Windows defaults"))
     return F, ok
+
+
+# =============================================================== "Mark as safe": the user's own trust list
+# Something the user knows (a program they wrote, a tool they trust) can be marked as safe so it stops being flagged.
+# The trust is bound to the exact thing that runs: the item (its task, service, registry value or extension), its
+# command, the file it runs and that file's SHA-256, or, when the file carries a valid Authenticode signature, its
+# signer. A different file, command or hash (an update, a replaced program, an entry that points elsewhere) no longer
+# matches, and the item is flagged again. The list lives in settings.json (trustedAutostart, settings.py validates it);
+# there are no special cases: the user decides. Trusted items count as "low" everywhere (findings, score, badges) and
+# keep their reasons ("riskWas" holds the risk they had).
+# An item that starts a launcher (powershell.exe -File x.ps1, cmd /c x.bat, wscript x.vbs, rundll32 x.dll,Entry...) is
+# bound to what the launcher runs, never to the launcher's own Microsoft signature (identity "bind": "script": the
+# script's path and SHA-256), or, for a command written into the entry with no file (-EncodedCommand, -Command code),
+# to the exact command text ("bind": "inline": the SHA-256 of the command). Both also carry "via", a fingerprint of the
+# launchers on the way (their path when they are Windows' own, else their signer or their SHA-256), so a replaced
+# python.exe is flagged again too. An entry saved before 3.0.0 bound such an item to the interpreter (its path and its
+# Microsoft signer): it no longer matches, and the item is flagged again until the user marks the script itself.
+IDENT_V = 2                      # what "ident" means; an older check's items are brought up to date (refresh_idents)
+_HASH_LOCK = threading.Lock()
+_HASHES = {"file": None, "d": {}}
+_HASH_KEEP = 3000
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+TREE_MAX_FILES = 20000           # a browser extension's folder bigger than this can't be pinned down (nothing to trust)
+TREE_MAX_BYTES = 512 * 1024 * 1024
+_TRUST_PATH_MAX = 1024           # the longest path settings.trusted_autostart keeps
+
+
+def _hashes():
+    f = _dpath("hashes.json")
+    if _HASHES["file"] != f:
+        d = _read_json(f, {}) or {}
+        _HASHES.update(file=f, d=d if isinstance(d, dict) else {})
+    return _HASHES["d"]
+
+
+def _sha256_of(path):
+    d = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                d.update(chunk)
+    except OSError:
+        return None
+    return d.hexdigest()
+
+
+def file_sha256(path, fresh=False):
+    """SHA-256 of a file (lowercase hex), or None when it can't be read. Cached in memory and on disk by path, size,
+    modification time and file id, so a check only reads the files that are new or changed; fresh=True always reads
+    the file (what "Mark as safe" trusts is never taken from the cache)."""
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return None
+    if not os.path.isfile(path):
+        return None
+    k = f"{paths.norm_path(path)}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}"
+    if not fresh:
+        with _HASH_LOCK:
+            h = _hashes().get(k)
+        if isinstance(h, str) and _HEX64.match(h):     # the cache file is the user's: a damaged value is read again
+            return h
+    h = _sha256_of(path)
+    if h is None:
+        return None
+    _hash_put(k, h)
+    return h
+
+
+def _hash_put(k, h):
+    with _HASH_LOCK:
+        c = _hashes()
+        c[k] = h
+        if len(c) > _HASH_KEEP:
+            for old in list(c)[:len(c) - _HASH_KEEP // 2]:
+                del c[old]
+        try:
+            _write_json(_HASHES["file"], c)
+        except OSError:
+            pass
+
+
+def _tree_files(root):
+    """[(relative path, size, mtime_ns, file id)] of every file in a folder, sorted; None when it holds a link or a
+    junction, can't be listed, or is bigger than TREE_MAX_FILES / TREE_MAX_BYTES. Chromium's _metadata folder (the
+    hashes Chromium itself computes and may rewrite) is left out."""
+    out, total, stack = [], 0, [""]
+    while stack:
+        rel = stack.pop()
+        try:
+            with os.scandir(os.path.join(root, rel) if rel else root) as it:
+                for x in it:
+                    r = os.path.join(rel, x.name) if rel else x.name
+                    if x.is_symlink() or x.is_junction():
+                        return None
+                    if x.is_dir(follow_symlinks=False):
+                        if rel or x.name.lower() != "_metadata":
+                            stack.append(r)
+                        continue
+                    st = x.stat(follow_symlinks=False)
+                    total += st.st_size
+                    out.append((r, st.st_size, st.st_mtime_ns, st.st_ino))
+                    if len(out) > TREE_MAX_FILES or total > TREE_MAX_BYTES:
+                        return None
+        except OSError:
+            return None
+    out.sort(key=lambda x: x[0].lower())
+    return out
+
+
+def tree_sha256(root, fresh=False):
+    """One SHA-256 for a whole folder (an unpacked browser extension: its scripts, not only its manifest): each file's
+    relative path and content, in order. None when it can't be pinned down (see _tree_files). Cached like
+    file_sha256, keyed by every file's path, size, date and id."""
+    files = _tree_files(root)
+    if not files:
+        return None
+    k = "tree|" + hashlib.sha256(f"{paths.norm_path(root)}|{files!r}".encode("utf-8", "surrogatepass")).hexdigest()
+    if not fresh:
+        with _HASH_LOCK:
+            h = _hashes().get(k)
+        if isinstance(h, str) and _HEX64.match(h):
+            return h
+    d = hashlib.sha256()
+    for r, _, _, _ in files:
+        fh = _sha256_of(os.path.join(root, r))
+        if fh is None:
+            return None
+        d.update(r.replace("\\", "/").lower().encode("utf-8", "surrogatepass") + b"\0" + bytes.fromhex(fh))
+    h = d.hexdigest()
+    _hash_put(k, h)
+    return h
+
+
+def _target(e):
+    """What an auto-start item stands for: the program it runs, or a browser extension's package file or folder."""
+    if e.get("kind") == "ext":
+        p = e.get("path") or ""
+        return p if p and os.path.isabs(p) and os.path.exists(p) else ""
+    exe = e.get("exe") or ""
+    return exe if exe and os.path.isabs(exe) and not e.get("missing") and os.path.isfile(exe) else ""
+
+
+def _system_place(path):
+    """True for a file in Windows' own folders or Program Files (where only an administrator writes)."""
+    pd = os.environ.get("ProgramData", r"C:\ProgramData")
+    roots = [paths.kf("Windows") or os.environ.get("SystemRoot", r"C:\Windows"), os.path.join(pd, "Microsoft")] + \
+            [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")]
+    return any(r and paths.is_within(path, r) for r in roots)
+
+
+def _put_script(e, scr):
+    """An item that starts a launcher speaks of what it runs: "script" (path, its signature), "interp" (the launcher
+    and its own signature, kept apart), and its publisher and signature are the script's, not Microsoft's."""
+    e["interp"] = {"name": _launcher_app(e.get("exe")) or "", "path": e.get("exe") or "", "sig": e.get("sig"),
+                   "signer": e.get("signer") or ""}
+    e["script"] = scr
+    e["sig"] = scr.get("sig")
+    e["signer"] = e["pub"] = scr.get("signer") or ""
+
+
+def _launch_of(e):
+    """launch() for an item of a check (also an older one, which kept only its exe and its command line)."""
+    if e.get("kind") == "ext":
+        return None
+    exe, cmd = e.get("exe") or "", str(e.get("cmd") or "").strip()
+    if not exe or not _launcher_app(exe):
+        return None
+    q = f'"{exe}"'
+    args = cmd[len(q):] if cmd.startswith(q) else _split_cmd(cmd)[1]
+    return launch(exe, args.strip())
+
+
+def _via(e, L, fresh=False):
+    """The fingerprint of the launchers an item goes through (outermost first): Windows' own by their path, any
+    other by its valid signer (the outermost, whose signature the check read) or its SHA-256. None when one of them
+    can't be read."""
+    win = paths.kf("Windows") or os.environ.get("SystemRoot", r"C:\Windows")
+    isig = e.get("interp") if isinstance(e.get("interp"), dict) else {"sig": e.get("sig"), "signer": e.get("signer")}
+    parts = []
+    for i, p in enumerate(L["chain"]):
+        if not (p and os.path.isabs(p) and os.path.isfile(p)):
+            return None
+        if paths.is_within(p, win):
+            parts.append(paths.norm_path(p) + "|windows")
+        elif i == 0 and isig.get("sig") == "valid" and isig.get("signer"):
+            parts.append(paths.norm_path(p) + "|signer|" + isig["signer"])
+        else:
+            h = file_sha256(p, fresh)
+            if not h:
+                return None
+            parts.append(paths.norm_path(p) + "|sha256|" + h)
+    return hashlib.sha256("\n".join(parts).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _launch_identity(e, L, fresh=False):
+    exe = _target(e)                                     # the launcher itself must be there
+    if not exe:
+        return None
+    if L["kind"] == "file":
+        h = file_sha256(L["path"], fresh)
+        if not h:
+            return None
+        ident = {"path": L["path"], "sha256": h, "bind": "script"}
+    elif L["kind"] == "inline":
+        cmd = str(e.get("cmd") or "").strip()
+        ident = {"path": exe, "sha256": hashlib.sha256(cmd.encode("utf-8", "surrogatepass")).hexdigest(), "bind": "inline"}
+    else:
+        return None                                      # gone, can't be placed, or on the internet: nothing to pin down
+    via = _via(e, L, fresh)
+    if not via:
+        return None
+    ident.update(via=via, app=L["app"], launcher=exe)
+    return ident
+
+
+def identity(e, fresh=False):
+    """What "Mark as safe" binds to for this item right now: {path, signer} for a validly signed program, {path,
+    sha256} otherwise (an unpacked extension: the SHA-256 of its whole folder, so a changed script is flagged again,
+    not only a changed manifest). An item that starts a launcher: {path, sha256, bind: "script", via} for the script it
+    runs, {path (the launcher), sha256 (of the command), bind: "inline", via} for a command with no file (app and
+    launcher say what to show). None when there is nothing to pin down (a file that no longer exists, a bare name, a
+    script on the internet). fresh=True reads the files again instead of taking their hashes from the cache."""
+    L = _launch_of(e)
+    if L:
+        return _launch_identity(e, L, fresh)
+    f = _target(e)
+    if not f:
+        return None
+    if e.get("kind") != "ext" and e.get("sig") == "valid" and e.get("signer"):
+        return {"path": f, "signer": e["signer"]}
+    if e.get("kind") == "ext" and os.path.isdir(f):
+        h = tree_sha256(f, fresh) if os.path.isfile(os.path.join(f, "manifest.json")) else None
+    else:
+        h = file_sha256(f, fresh) if os.path.isfile(f) else None
+    return {"path": f, "sha256": h} if h else None
+
+
+def trust_matches(t, e):
+    """True when trust entry t still describes item e exactly: same item, same command, same file, same hash (or the
+    same valid signer)."""
+    ident = e.get("ident")
+    if not ident or not isinstance(t, dict) or t.get("id") != e.get("id"):
+        return False
+    if paths.norm_path(t.get("path") or "") != paths.norm_path(ident.get("path") or ""):
+        return False
+    if (t.get("cmd") or "").strip().lower() != (e.get("cmd") or "").strip().lower():
+        return False
+    # a script is never matched by an entry made for its interpreter, nor the other way round
+    if (t.get("bind") or "") != (ident.get("bind") or ""):
+        return False
+    if t.get("bind") and (not t.get("via") or t.get("via") != ident.get("via")):
+        return False
+    if t.get("sha256"):
+        return t["sha256"] == ident.get("sha256")
+    return bool(t.get("signer")) and t.get("signer") == ident.get("signer")
+
+
+def apply_trust(items, trusted):
+    """Marks the items the trust list covers (risk "low", "trusted", "riskWas"); undoes the marks of the ones it no
+    longer covers. Pure: uses each item's "ident" from its check."""
+    for e in items:
+        if "riskWas" in e:
+            e["risk"] = e.pop("riskWas")
+        e.pop("trusted", None)
+        if e.get("risk") == "low":
+            continue
+        t = next((t for t in trusted if trust_matches(t, e)), None)
+        if t:
+            e["riskWas"], e["risk"] = e["risk"], "low"
+            e["trusted"] = {"at": t.get("at") or 0, "by": "sha256" if t.get("sha256") else "signer"}
+    return items
+
+
+_RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+def _settle(res, trusted, sort=False):
+    """Applies the trust list to a persistence result: marks, findings and the score's weights. A new check is also
+    sorted (riskiest first); a change of the list keeps the order, so what the user just marked stays where it was."""
+    items = res.get("items")
+    if not isinstance(items, list):
+        return res
+    apply_trust(items, trusted)
+    if sort:
+        items.sort(key=lambda e: (_RANK.get(e.get("risk"), 3), e.get("kind") or "", (e.get("name") or "").lower()))
+    res["findings"], res["passed"] = persist_findings(items, res.get("hooksOk", True))
+    res["trustedN"] = sum(1 for e in items if e.get("trusted"))
+    return res
+
+
+def _trusted():
+    try:
+        return _settings.trusted_get()
+    except Exception:
+        return []
+
+
+def _cached_persistence():
+    with _CACHE_LOCK:
+        c = _read_json(_cache_file(), {}) or {}
+    p = c.get("persistence")
+    return p.get("data") if isinstance(p, dict) and isinstance(p.get("data"), dict) else None
+
+
+def _resettle(trusted, idents=None):
+    """The last check's auto-starts again with this trust list (saved, keeping the check's date), or None. Read,
+    settled and written as one step: a check that finishes meanwhile is never overwritten by the older one."""
+    with _CACHE_LOCK:
+        c = _read_json(_cache_file(), {}) or {}
+        p = c.get("persistence")
+        res = p.get("data") if isinstance(p, dict) and isinstance(p.get("data"), dict) else None
+        if res is None:
+            return None
+        for e in res.get("items") or []:                 # what trust_add just read (an older check had none)
+            if isinstance(e, dict) and e.get("id") in (idents or {}):
+                e["ident"] = idents[e["id"]]
+        _settle(res, trusted)
+        c["persistence"] = {"t": p.get("t") or time.time(), "data": res, "lang": p.get("lang") or language()}
+        try:
+            _write_json(_cache_file(), c)
+        except OSError:
+            pass
+    return res
+
+
+def _stale_idents(res):
+    """The flagged (or trusted) items of a check whose "ident" is missing or older than IDENT_V: a check made before
+    "Mark as safe" existed, or before scripts were told apart from their interpreter."""
+    return [e for e in (res or {}).get("items") or [] if isinstance(e, dict)
+            and (e.get("risk") != "low" or "riskWas" in e) and e.get("identV") != IDENT_V]
+
+
+def refresh_idents():
+    """Brings the last check's flagged items up to date without a new check: what their launcher runs (the script,
+    its signature: the row says it, not the interpreter's Microsoft signature) and what Mark as safe binds them to.
+    Their risk and reasons stay the check's until the next one. Only flagged items, and their hashes and signatures
+    are cached. Saved with the check's date, unless a newer check is there by then. {t, data} or None (nothing to do)."""
+    with _CACHE_LOCK:
+        c = _read_json(_cache_file(), {}) or {}
+    p = c.get("persistence")
+    res = p.get("data") if isinstance(p, dict) and isinstance(p.get("data"), dict) else None
+    if res is None or p.get("lang") != language():
+        return None
+    todo = _stale_idents(res)
+    if not todo:
+        return None
+    Ls = [(e, _launch_of(e)) for e in todo]
+    sigs = _signatures([L["path"] for _, L in Ls if L and L["kind"] == "file" and os.path.isabs(L["path"])])
+    for e, L in Ls:
+        if L and "interp" not in e:                      # its sig, signer and pub are still the interpreter's
+            _put_script(e, _script_info(L, sigs))
+        e["ident"], e["identV"] = identity(e), IDENT_V
+    with _CACHE_LOCK:
+        c = _read_json(_cache_file(), {}) or {}
+        now = c.get("persistence")
+        if not isinstance(now, dict) or now.get("t") != p.get("t"):
+            return None                                  # a newer check is there: it has all of this already
+        _settle(res, _trusted())
+        c["persistence"] = {"t": p.get("t"), "data": res, "lang": p.get("lang")}
+        try:
+            _write_json(_cache_file(), c)
+        except OSError:
+            pass
+    return {"t": p.get("t"), "data": res}
+
+
+def trust_list():
+    return _settings.trusted_get()
+
+
+def _last_item(eid):
+    res = _cached_persistence()
+    return next((x for x in (res or {}).get("items") or [] if isinstance(x, dict) and x.get("id") == eid), None)
+
+
+def _no_ident(e):
+    """Why an item has nothing to mark as safe."""
+    L = _launch_of(e)
+    if L and L["kind"] == "remote":
+        return tr("It runs something from the internet, which can change at any time, so it can't be marked as safe.")
+    if L and L["kind"] != "inline" and _target(e):
+        return tr("Its script can't be found or read, so there is nothing to mark as safe.")
+    return tr("Its file can't be read, so there is nothing to mark as safe.")
+
+
+def trust_ident(eid):
+    """What "Mark as safe" would trust for one item of the last check, read now (fresh hashes, also for a check made
+    before its item had any): the dialog shows it and trust_add checks it again. {ok, ident} or {ok: False, error}."""
+    e = _last_item(eid)
+    if not e:
+        return {"ok": False, "error": tr("This item is no longer in the list. Check again, then try once more.")}
+    ident = identity(e, fresh=True)
+    if not ident:
+        return {"ok": False, "error": _no_ident(e)}
+    return {"ok": True, "ident": ident}
+
+
+def _same_ident(a, b):
+    return (paths.norm_path(a.get("path") or "") == paths.norm_path(b.get("path") or "")
+            and all((a.get(k) or None) == (b.get(k) or None) for k in ("sha256", "signer", "bind", "via")))
+
+
+def trust_add(eid, shown=None):
+    """"Mark as safe" for one item of the last check. The file is read again now: when it no longer is what the dialog
+    showed (shown = {path, sha256 | signer, bind?, via?}), nothing is trusted. Returns {ok, entry, trusted,
+    persistence}."""
+    e = _last_item(eid)
+    if not e:
+        return {"ok": False, "error": tr("This item is no longer in the list. Check again, then try once more.")}
+    ident = identity(e, fresh=True)        # read again now, not from the hash cache
+    if not ident:
+        return {"ok": False, "error": _no_ident(e)}
+    if isinstance(shown, dict) and not _same_ident(shown, ident):
+        return {"ok": False, "error": tr("Its file changed since the last check. Check again before marking it as safe.")}
+    if len(ident["path"]) > _TRUST_PATH_MAX:
+        return {"ok": False, "error": tr("Its path is too long to mark as safe.")}
+    cmd = str(e.get("cmd") or "")
+    if len(cmd) > 8192:
+        return {"ok": False, "error": tr("Its command is too long to mark as safe.")}
+    entry = {"id": eid, "path": ident["path"], **({"sha256": ident["sha256"]} if ident.get("sha256") else {"signer": ident["signer"]}),
+             **({"bind": ident["bind"], "via": ident["via"]} if ident.get("bind") else {}),
+             "name": str(e.get("name") or "")[:260], "where": str(e.get("where") or "")[:2048], "cmd": cmd,
+             "kind": str(e.get("kind") or "")[:16], "at": round(time.time(), 3)}
+    full = []
+
+    def change(lst):
+        lst = [t for t in lst if t["id"] != eid]  # one entry per item: what it runs now replaces what it ran before
+        if len(lst) >= _settings.TRUST_MAX:
+            full.append(1)
+            return lst
+        return lst + [entry]
+    new = _settings.trusted_edit(change)
+    if new is None:
+        return {"ok": False, "error": tr("The settings file can't be saved right now. Try again in a moment.")}
+    if full:
+        return {"ok": False, "error": tr("You have marked {n} items as safe, the most StellarHub keeps. Remove some in Settings > Privacy & Security first.", n=_settings.TRUST_MAX)}
+    if not any(t["id"] == eid and (t.get("sha256") or t.get("signer")) == (entry.get("sha256") or entry.get("signer"))
+               and t.get("bind") == entry.get("bind") and t.get("via") == entry.get("via") for t in new):
+        # the settings file's checks refused the entry: nothing was trusted, so this is not a success
+        return {"ok": False, "error": tr("The settings file can't be saved right now. Try again in a moment.")}
+    res = _resettle(new, {eid: ident})     # an item of an older check now has what it was bound to
+    return {"ok": True, "entry": entry, "trusted": new, "persistence": res}
+
+
+def trust_remove(eid):
+    """Takes an item off the trust list (it is flagged again). Returns {ok, removed, trusted, persistence}."""
+    removed = []
+
+    def change(lst):
+        removed.extend(t for t in lst if t["id"] == eid)
+        return [t for t in lst if t["id"] != eid]
+    new = _settings.trusted_edit(change)
+    if new is None:
+        return {"ok": False, "error": tr("The settings file can't be saved right now. Try again in a moment.")}
+    return {"ok": True, "removed": removed, "trusted": new, "persistence": _resettle(new)}
+
+
+def trust_restore(entries):
+    """Puts back entries trust_remove returned (its Undo). They go through the same validation as the file."""
+    back = _settings.trusted_autostart(entries)
+    ids = {t["id"] for t in back}
+
+    def change(lst):
+        return ([t for t in lst if t["id"] not in ids] + back)[-_settings.TRUST_MAX:]
+    new = _settings.trusted_edit(change)
+    if new is None:
+        return {"ok": False, "error": tr("The settings file can't be saved right now. Try again in a moment.")}
+    return {"ok": True, "trusted": new, "persistence": _resettle(new)}
 
 
 def _set_autostart(eid, enabled):

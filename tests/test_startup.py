@@ -237,6 +237,49 @@ class EarlyExit(unittest.TestCase):
         exit_.assert_called_once_with(0)  # (only reached if TerminateProcess could not end it)
 
 
+class TestProfile(unittest.TestCase):
+    def test_the_isolated_profile_removal_is_retried_until_it_is_gone(self):
+        """WebView2's helpers that outlive its browser process still held a file or two when the folder was removed
+        (6 runs in 14 left a skeleton of folders in %TEMP%): the removal is tried again until the folder is gone."""
+        import shutil
+        from stellarhub import app
+        web = os.path.join(tempfile.mkdtemp(), "stellarhub_isolated_424242")
+        os.makedirs(os.path.join(web, "EBWebView", "Default"))
+        real, calls = shutil.rmtree, []
+
+        def held_twice(path, ignore_errors=False):
+            calls.append(path)
+            if len(calls) <= 2:  # still held: removes nothing
+                return
+            real(path, ignore_errors=ignore_errors)
+        with mock.patch.object(app, "WEB_DIR", web), mock.patch.object(shutil, "rmtree", side_effect=held_twice), \
+                mock.patch("psutil.wait_procs"):
+            app._drop_test_profile(wait=0, retry_for=5)
+        self.assertEqual(len(calls), 3)
+        self.assertFalse(os.path.exists(web))
+
+    def test_never_anything_but_that_folder(self):
+        import shutil
+        from stellarhub import app
+        with mock.patch.object(app, "WEB_DIR", os.path.join(tempfile.gettempdir(), "webview")), \
+                mock.patch.object(shutil, "rmtree") as rm, mock.patch("psutil.wait_procs"):
+            app._drop_test_profile(wait=0, retry_for=0)
+        rm.assert_not_called()
+
+
+class SourceLauncher(unittest.TestCase):
+    def test_run_py_imports_multiprocessing_only_for_the_exe(self):
+        """freeze_support() only does something in the installed exe; importing multiprocessing for it cost every
+        source start 40-70 ms before anything else began."""
+        import ast
+        with open(os.path.join(instance.config.base_dir(), "run.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        self.assertNotIn("multiprocessing", [a.name for n in top for a in getattr(n, "names", [])])
+        guarded = [n for n in tree.body if isinstance(n, ast.If) and "frozen" in ast.unparse(n.test)]
+        self.assertTrue(guarded and "freeze_support" in ast.unparse(guarded[0]))
+
+
 class Jobs(unittest.TestCase):
     def test_finished_jobs_need_no_timer_thread(self):
         from stellarhub.engine import jobs
@@ -275,6 +318,53 @@ class StagedUpdateAtStart(unittest.TestCase):
                     mock.patch.object(selfupdate, "apply_staged_at_start", return_value=True) as apply:
                 self.assertEqual(startup.install_staged_update(False), installs, prefs)
                 self.assertEqual(apply.called, installs, prefs)
+
+
+class SessionEndCalledOff(unittest.TestCase):
+    """Windows signing out, restarting or shutting down marks StellarHub as quitting (every close goes through, the
+    Autopilot stops). When that was called off (another program held it up, the user chose Cancel) it stayed so for
+    good: Alt+F4 quit instead of hiding in the tray, with no "still running" question, and no routine ran again."""
+
+    def _api(self):
+        from stellarhub.api.main_window import MainWindowApi
+
+        class A(MainWindowApi):
+            def __init__(self):
+                self._quitting = False
+        return A()
+
+    def test_a_cancelled_session_end_is_undone(self):
+        from stellarhub import startup
+        from stellarhub.engine import autopilot
+        api = self._api()
+        with mock.patch.object(autopilot, "stop") as stop, mock.patch.object(autopilot, "start") as start, \
+                mock.patch.object(startup, "_autopilot_alive", side_effect=[True, False]):
+            t = startup.session_ending(api, after=0.05)
+            self.assertTrue(api._quitting)
+            stop.assert_called_once()
+            t.join(2)
+            # (session_end_cancelled runs on the timer: wait for it to have polled the Autopilot's threads)
+            end = time.monotonic() + 3
+            while not start.called and time.monotonic() < end:
+                time.sleep(0.02)
+        self.assertFalse(api._quitting)
+        start.assert_called_once()
+
+    def test_a_real_quit_or_a_second_session_end_is_left_alone(self):
+        from stellarhub import startup
+        from stellarhub.engine import autopilot
+        api = self._api()
+        with mock.patch.object(autopilot, "stop"), mock.patch.object(autopilot, "start") as start, \
+                mock.patch.object(startup, "_autopilot_alive", return_value=False):
+            startup.session_ending(api, after=60).cancel()
+            gen = api._session_end_gen
+            startup.session_ending(api, after=60).cancel()  # Windows asked again: the first timer must do nothing
+            self.assertFalse(startup.session_end_cancelled(api, gen, True))
+            self.assertTrue(api._quitting)
+            api._quit_started = True  # the user quit meanwhile
+            self.assertFalse(startup.session_end_cancelled(api, api._session_end_gen, True))
+            self.assertTrue(api._quitting)
+        start.assert_not_called()
 
 
 if __name__ == "__main__":

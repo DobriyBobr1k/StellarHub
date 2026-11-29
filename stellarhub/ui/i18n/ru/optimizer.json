@@ -917,6 +917,7 @@
   "Check what it is": "Проверьте, что это",
   "Administrator": "Администратор",
   "Open": "Открыто",
+  "optimizer|Open": "Открыто",
   "to create the restore point and change services. Without it, those steps are skipped.": "для создания точки восстановления и изменения служб. Без него эти действия будут пропущены.",
   "Checking which programs have files open… {i} of {n}": "Проверка программ с открытыми файлами… {i} из {n}",
   "Reading {name}… {i} of {n} folders": "Чтение {name}… папок: {i} из {n}",
@@ -938,5 +939,6 @@
   "Analyze reads the apps that start with Windows and how much each one slows the start. Nothing changes.": "Анализ проверяет приложения, запускаемые вместе с Windows, и оценивает, насколько каждое из них замедляет запуск. Ничего не меняется.",
   "Analyze reads the Windows services and which ones you could set to manual. Nothing changes.": "Анализ проверяет службы Windows и определяет, какие из них можно перевести на ручной запуск. Ничего не меняется.",
   "Analyze looks for entries that point to programs and files that are gone. Nothing is fixed until you choose to.": "Анализ ищет записи, указывающие на отсутствующие программы и файлы. Ничего не исправляется, пока вы сами этого не выберете.",
-  "These results are from then. Analyze to read them again.": "Это результаты предыдущего анализа. Запустите анализ, чтобы прочитать их снова."
+  "These results are from then. Analyze to read them again.": "Это результаты предыдущего анализа. Запустите анализ, чтобы прочитать их снова.",
+  "It works again, so it was left as it is.": "Снова работает, поэтому оставлено как есть."
 }

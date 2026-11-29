@@ -30,7 +30,7 @@ SH.module({
 
 - A tab can be hidden by a condition: a third item in its `SH.MODS` entry, `['registry', 'Registry', () => !!SH.state.settings.registryCleaner]`, or `when` on a tab object a module declares itself. While it returns false there is no tab button (`hidden`), no palette entry and `#mod/tab`, `setTab` and `go(id, { tab })` ignore it; its panel is still built but never shown, and `*` walks only the visible tabs. The shell re-checks every condition when any setting changes (`SH.on('setting')`) and after import or reset, and moves off a tab that just went away. Palette actions (`SH.actions.add`) take the same `when`. Modules must not show or run anything for a hidden tab (no badges, no scans, no palette actions).
 - `.tab` is `position:absolute; inset:0; overflow:auto`. For a full-screen layout with its own internal scrolling, add the `fill` class to the tab's `el`.
-- Compact layout: below 1100 x 700 CSS px (`SH.zoomRule.compact`, js/zoom.js) shell.js sets `html[data-layout=scroll]`
+- Compact layout: below 1100 x 700 CSS px (`SH.zoomRule.compact`, js/zoom.js), shell.js sets `html[data-layout=scroll]`
   (`"fit"` otherwise, `SH.layout`, event `layout`). The `.view` then scrolls as one page and `.mod` (Home: `.home-grid`)
   is at least as tall as in a 760 px window (`--fit-h`), so a tab's fit-to-height layout keeps its room and nothing is
   clipped; the page ends with `--dockspace` free so the last row scrolls clear of the dock. A module needs no code for
@@ -93,6 +93,22 @@ Tokens: `--void --deep --raise --raise2 --raise3 --line --line2 --ink --mute --f
 - `SH.Spring(v, k, c)` with `.t` (target), `.step(dt)`, `.set(v)`. Interruptible by nature.
 - Only `transform`, `opacity`, `filter`, `clip-path`, `stroke-dashoffset`. Quick ones: 83/167/250 ms; large ones ≤ 500 ms. Never `ease-in` on entry.
 - Respect the intensity (`max`, `normal`, `min`): at `min`, nothing loops. Read it with `SH.effInt()`, never `SH.state.settings.intensity` (see "Lighter effects on battery"); `SH.motion()` already applies it.
+- Liquid glass (3.0.0, an experiment: `js/glassfx.js` + `css/glassfx.css`, setting `liquidGlass`, Settings > Animation,
+  on by default). For the mouse, touch and pen only. A press on a control (dock icons, buttons, tabs, Home tiles, rows
+  that act) sinks it a few pixels through the individual `scale` property (never `transform`, so it adds to whatever
+  the control animates) and lights it from inside (`.gfx-lens`, a child it adds for the press and removes after);
+  released, it comes back on a gentle spring. A long press (450 ms, still) on a dock icon shows a peek (`.gfx-peek`:
+  the module's status and up to four of its palette actions and sections, `SH.paletteItems`/`SH.dockStatus`); on a Home
+  Mosaic tile it lifts and opens its component sheet. Dragging a Mosaic tile (or the System health card) past the
+  threshold stretches its glass toward the pointer (rubber band, at most ~16 px; `translate`/`scale`), and it wobbles
+  back when let go (the one damped overshoot, on purpose). The click after a long press or a stretch is swallowed
+  once; a plain click is untouched. Off with the setting, reduced motion, intensity `min`, Calm StellarHub and
+  controller mode (`html[data-gfx=off|lite|full]`); Lighter effects drop the light and the wobble. Nothing runs while
+  idle: only `pointerdown`, `click` and `contextmenu` listeners stay; a frame is asked for only while a stretch moves.
+  Never on inputs, sliders, switches, canvases (the 3D view, charts), the storage map, the window's edges or anything
+  marked `[data-nogfx]` (use it on a new surface that drags). A Mosaic tile's own press (bento.js) steps aside when
+  `SH.glassfx.took(e)`. Touch keeps the compact layout scrolling (`touch-action: pan-y` there: only a sideways pull
+  stretches). Tests: `tests/test_glassfx.py`.
 
 ## Sounds
 
@@ -323,6 +339,7 @@ SH.logActivity('Drivers updated', { sub: '2 installed', ic: 'drivers', go: 'driv
 - `system.pc_info()` answers at once with the last measurement; when it is older than 30 minutes (`STALE_AFTER`) it starts one background refresh (one at a time) and the next call has the new data. Home asks `system.pc_info_fresh` (in the engine's own thread, never blocking the UI) at start if the saved copy is old, when it is shown again and every 10 minutes while open, and updates the header facts and the components only if something changed.
 - Whatever Windows does not provide arrives as `null`: the UI shows "—" (`SH.tele.has`, `SH.tele.fmt`).
 - Anything destructive always gets: a confirmation in the UI, `SH.requireAdmin` if needed, a restore point or a backup first, and undo whenever possible.
+- Privacy & Security > Mark as safe (`privacy.trust_add`): the trust is bound to what actually runs. An auto-start that starts a launcher (`powershell`/`pwsh -File` or `-Command` with a script, `cmd /c x.bat`, `wscript`/`cscript`, `mshta`, `rundll32 dll,Entry`, `regsvr32`, `python`, `node`, `java -jar`, `conhost`/`explorer`/`start` wrappers; `privacy.launch()` reads each one's command line) is bound to the script's path and SHA-256 (`bind: 'script'`), or, with no file (`-EncodedCommand`, inline code), to the SHA-256 of the exact command (`bind: 'inline'`, and the dialog says so), plus `via` (the launchers' fingerprint), never to the interpreter's Microsoft signature; a script that is gone, can't be placed or is on the internet can't be marked. The row's Signature says whose is whose ("Interpreter: PowerShell, signed by Microsoft Windows · Script: not signed") and its publisher is the script's. Every flagged item shows the button: an item of a check made before it had an identity (`ident` missing) gets one when the dialog opens (`privacy.trust_ident`, read fresh), and `privacy.cached` marks such a check `identStale` so the page asks `privacy.refresh_idents` to bring its flagged items up to date quietly (same check date; dropped when a newer check is there). `ident: null` (nothing to pin down) is the only case without the button. Entries saved for an interpreter before 3.0.0 match nothing: those items are flagged again.
 - Performance: no layout reads (`offsetLeft`, `getBoundingClientRect`) in per-frame loops; long lists use `content-visibility:auto` or virtualization, except a grid of cards (it lays the whole grid out again for every card that scrolls in or out: App Hangar's catalog is always rendered). A picture in a list has a fixed size in px, never a percentage (a lazy icon that loads as it scrolls in otherwise lays its list out again).
 - Commands that run other programs (winget, installers) go through `updater._stream`, which ends when the command ends even if a process it started keeps the output pipe open (Foxit's update service did), and reports silence through `on_tick`.
 - Start and exit: `stellarhub/splash.py` is the start screen (a Win32 layered window on its own thread). The main window is created off screen (WebView2 does not load a hidden window) and `Api._reveal` moves, maximizes and shows it when the UI calls `ui_ready`; `SH.enter()` / `SH.leave()` (core.js) fade the page in and out, and `Api.quit` waits for the fade. `STELLARHUB_NO_SPLASH=1` turns the start screen off.
@@ -356,4 +373,87 @@ Every sentence the user reads is written in English and wrapped: `SH.t('Scan the
 `SH.t('{n} files', { n })`. Static text in HTML files uses `data-t` (text) and `data-t-attr="title aria-label"`
 (attributes). Engine code that produces visible text uses `tr()` from `stellarhub/i18n.py`. The dictionaries, the
 rules and the glossary are in [`stellarhub/ui/i18n/`](../stellarhub/ui/i18n/README.md). Never compare displayed text
-in code, and format numbers with `SH.fmt1` / `SH.fmtInt`, which follow the interface language.
+in code, and format numbers with `SH.fmt1` / `SH.fmtInt` and percentages with `SH.fmtPct(v, dec)` ("80 %" in Spanish,
+French and Russian, "80%" elsewhere), which follow the interface language.
+
+## 3.0.0 (Orion): the places the four features build on
+
+Light mode (WP1), Health over time (WP2), Profiles (WP3) and the Weekly report (WP4) add no module, dock icon or Home
+panel: each lives in a place that already exists. The scaffold froze these contracts; while a feature's package is
+missing, StellarHub behaves as in 2.x.
+
+**Settings** (`core.js` DEFAULTS/ENUM/SHAPE, `settings.py` for the engine):
+- `colorMode`: `'system'` (Match Windows) | `'light'` | `'dark'`. Not `lightMode`, which is "Lighter effects".
+  `settings.color_mode(s)`.
+- `healthHistory` (true), `weeklyReport` (true; it starts off for someone who had Scheduled Tasks' weekly notification
+  off: `settings.weekly_report_on(s)`, the day is `settings.weekly_day(s)` from Scheduled Tasks' picker).
+- `profiles`: `{gaming: {power, apps, reopen, mute, gameMode, calm, lite}, quiet: {...}}`, kept on Reset;
+  `settings.profiles_config(s)` checks every field (at most 30 apps, bare `.exe` names).
+
+**State and events**:
+- `SH.state.profile` (`'normal'|'gaming'|'quiet'`), `SH.state.fxPaused` (Calm StellarHub: `SH.effInt()` is `'min'`),
+  `SH.state.profileLite` (the Quiet profile's Lighter effects, `telemetry.js`). The engine tells every window
+  `SH.emit('profile', { active, calm, lite })`; core.js applies it to `SH.state` before any other listener.
+- `SH.emit('weekly', { kind: 'ready', id })`: a new weekly report. `SH.emit('opensheet', { kind })`: the engine opened the
+  window from a notification and wants that sheet.
+- Color mode (Light mode): `SH.resolveMode()` (the setting, for Match Windows the engine's `appsLight` from `info()` and
+  `SH.emit('systheme', { light })`, else `prefers-color-scheme`), `SH.applyMode({ quiet, noEngine })` and
+  `SH.tone(hex, mode)` live in core.js's marked block. `html[data-mode]` is set before the first paint by the same head
+  script in `index.html`, `tray.html` and `widget.html` (`?mode=light|dark` forces it: previews, screenshots).
+  `--accent`/`--accent2` are toned deeper in light mode (text and lines read on white, `--on-accent` is white there);
+  `--brand`/`--brand2` keep the raw pair: only for the logo, the 3D lights and the sky. Canvases re-read their colors on
+  `look`. Parts that exist in one mode only: `.lm-only` / `.dm-only`.
+  Themes: one choice for both modes (`theme`: `deep`, `dusk`, `eclipse`, `SH.THEMES`); each has a dark and a light
+  version with its own name, `SH.themeName(id, mode)` (dark Deep space, Dusk, Eclipse; light Star chart, Dawn, Zenith).
+  Show a theme by that, never by a hard-coded name. A light theme is its token block in `base.css`, its `.atmo` ground
+  and its sky drawing (`shell.js` `drawDaylight`, inks `--sky-ink`/`--sky-grid`/`--sky-grid2`, drawn on change only);
+  the 3D studio reads `LOOK3D_DAY[theme]` (`home/model3d.js`). `localStorage 'sh.theme'` lets the head scripts paint the
+  right ground first.
+  Tokens `--shade`, `--scrim`, `--paper`: use them through `color-mix` instead of `rgba(0,0,0,…)` and dark scrims
+  (`tests/test_css_literals.py`); `tests/test_contrast_tokens.py` keeps every theme in both modes at AA.
+
+**Mini sheet** (`js/minisheet.js`, `css/minisheet.css`): the one small dialog the features use.
+`SH.minisheet.open({ id, icon, title, sub, head(el), body(el), actions: [{ label, pri, ghost, icon, keep, run(h) }],
+origin, onClose(why) })` returns `{ el, update(fn | { title, sub, actions }), close(), open }`. One at a time (a new
+one replaces the open one, without a second sound); an action closes it, then runs (`keep: true` leaves it open);
+`<div class="ms-row" data-go="storage" data-tab="map" role="button" tabindex="0">` in the body opens a module. It is in
+the controller's and the sounds' dialog lists (`.ms-o.on`), so the focus trap, B, Esc and `panel_open`/`panel_close`
+come with it. Building blocks: `.ms-p`, `.ms-list`, `.ms-row`.
+
+**Where each feature plugs in** (its own files: `js/<f>.js`, `css/<f>.css`, `ui/i18n/<lang>/<area>.json` with the areas
+`appearance`, `health`, `profiles`, `weekly`, `engine/<f>.py`):
+- Settings: a whole section through `SH.settingsSections[id] = { html(), mount(el) }` (Profiles: listed only once
+  registered); a row inside General or Data through `SH.settingsRows.add('general' | 'data', { html(), mount(el) })`,
+  with `SH.settingsKit.tog / seg / rng` for rows that save a setting like the built-in ones.
+- Engine (`SH.engine(mod, fn)`): `health` summary, alert, ack, clear, status; `profiles` state, candidates, restore and
+  the job `apply`; `weekly` latest, dismiss, preview. App-side: `feed(sample)` (every telemetry sample), `tick()` (every
+  10 s on the Scheduled Tasks loop, `autopilot.on_tick`), `attach(emit, notify, is_shown, open_sheet)`,
+  `profiles.active()`, `profiles.calm()`, `profiles.restore()` (quit and session end), `profiles.restore_left_over()`
+  (start), `health.headline(days)`.
+- Marked places in shared files, one per package: comments `WP1: …` (core.js, shell.js, base.css), `/* weekly x (WP4) */`
+  (core.js `logActivity`), `WP2`/`WP4` (shell.js, at the rows hooks).
+
+**Profiles** (`engine/profiles.py`, `js/profiles.js`):
+- The engine is the truth: the active profile is `<data>/profiles/active.json` (written before anything changes), never a
+  setting. Restore puts back each value only if it still is what the profile set (a change the user made meanwhile
+  wins); a crash or a quit while active is undone at the next start, and a `RunOnce --restore-profile` brings Windows
+  notifications back even if StellarHub never opens again. Gaming → Quiet always goes through Normal.
+- Switching: `SH.profiles.choose(name)` (the popover, the palette) runs the job `profiles.apply(name, ask)`. With `ask`
+  (the top bar, the tray panel, the tray menu through `profiles.request`), when running apps would close nothing changes
+  yet: the engine shows the window and sends `SH.emit('opensheet', { kind: 'profile:gaming' | 'profile:quiet' })`, and
+  the page lists the apps in a mini sheet (`pf-ask`) before anything is closed. The result toast is silent (the control
+  already spoke: `toggle_on` into Gaming or Quiet, `toggle_off` back to Normal), with Undo after turning one on; a partial result is
+  `kind: 'warning'`.
+- Calm StellarHub (`profiles.calm()`, `SH.state.fxPaused`): `SH.effInt()` is `'min'`, the loading sonar is silent,
+  Scheduled Tasks defer their runs and hold non-error notifications, the quiet download of a new version waits (and
+  starts a minute after), Health over time's daily snapshot and the weekly report wait. New background work checks
+  `profiles.calm()` (engine) or `SH.state.fxPaused` (page) the same way. Quiet's Lighter effects: `SH.state.profileLite`.
+- Never closable, whatever the settings file says (the engine checks it, the page is never trusted): Windows' own
+  processes, security software, audio, peripheral and handheld control software, StellarHub, and whatever is in full
+  screen in the foreground. A window that stays up after `WM_CLOSE` is left alone ("may have unsaved work").
+- An isolated test copy (`STELLARHUB_ISOLATED=1`) only pretends (`state().simulated`): it never touches the power mode,
+  Game Mode, notifications or any app.
+- Places: the pill `#pfPill` (`.pf-pill`, before `#modePill`), the popover `.pf-pop` (`role=menu`, rows `.pf-opt`
+  `menuitemradio`; in the controller's and the sounds' dialog lists), `SH.settingsSections.profiles`, two items in the
+  tray menu and one row in the tray panel. In every language the pill's name stays short (Russian: Обычный, Игровой,
+  Тихий).

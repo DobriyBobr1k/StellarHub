@@ -45,8 +45,12 @@ def _health_wmi():
     mp = rows(r"root\Microsoft\Windows\Defender", "MSFT_MpComputerStatus", ["RealTimeProtectionEnabled", "AntivirusSignatureAge"])
     mp = mp[0] if mp else None
     av = rows(r"root\SecurityCenter2", "AntiVirusProduct", ["displayName"]) or []
-    err = [e for e in (rows(r"root\cimv2", "Win32_PnPEntity", ["Name", "ConfigManagerErrorCode"], "ConfigManagerErrorCode<>0") or [])
-           if e["ConfigManagerErrorCode"] != 22]
+    try:  # the devices with a problem from SetupAPI (~15 ms; the same WMI query took ~270 ms of Home's health)
+        from .drivers import device_problems
+        bad = device_problems()
+    except Exception:  # noqa: BLE001
+        bad = rows(r"root\cimv2", "Win32_PnPEntity", ["Name", "ConfigManagerErrorCode"], "ConfigManagerErrorCode<>0")
+    err = [e for e in (bad or []) if e["ConfigManagerErrorCode"] != 22]
     restore = None
     try:  # Get-ComputerRestorePoint: needs administrator rights (access denied otherwise: no restore point is reported)
         pts = wmi.query(r"root\default", "SystemRestore", ["SequenceNumber", "CreationTime"])
@@ -80,7 +84,7 @@ $av = @(Get-CimInstance -Namespace root\SecurityCenter2 AntiVirusProduct -ErrorA
 }""", timeout=40) or {}
     return r
 
-CACHE_VERSION = 6  # bump when labels or fields change, so an old cache is not shown
+CACHE_VERSION = 7  # bump when labels or fields change, so an old cache is not shown (7: monitors[].inst)
 _CACHE = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "StellarHub", "pcinfo.json")
 _lock = threading.Lock()
 _mem = None
@@ -203,7 +207,7 @@ def _numfmt(v):
     """A number the engine measured, written with the interface language's decimal separator."""
     from ..i18n import language
     txt = f"{v['num']:.{v.get('d', 1)}f}"
-    return txt.replace(".", ",") if language() in ("es", "pt", "it", "fr") else txt
+    return txt.replace(".", ",") if language() in ("es", "pt", "it", "fr", "ru") else txt
 
 
 def _tv(x):
@@ -427,13 +431,19 @@ def _clean(s):
 def _gpu_vram(name):
     # AdapterRAM tops out at 4 GB because it is 32-bit: for NVIDIA, NVML is asked instead (in this process; it was a
     # run of nvidia-smi.exe)
-    if "nvidia" in name.lower():
-        try:
-            from .telemetry import nvml_once
-            return (nvml_once() or {}).get("vramTotal")
-        except Exception:
-            return None
-    return None
+    # Any other card (AMD, Intel Arc): the dedicated memory the kernel reports for the adapter (D3DKMT), which does not
+    # wake a sleeping GPU (issue #10: Home showed an AMD card's memory in use but not its total)
+    try:
+        from .telemetry import adapter_vram, nvidia_asleep, nvml_once
+        # a card that is powered down is not woken for the PC sheet (measured again every 30 minutes): its memory
+        # total is in the kernel's adapter info too
+        if "nvidia" in name.lower() and not nvidia_asleep():
+            v = (nvml_once() or {}).get("vramTotal")
+            if v:
+                return v
+        return adapter_vram(name)
+    except Exception:
+        return None
 
 
 def _programs_count():
@@ -483,8 +493,44 @@ def counts():
     return {"programs": _programs_count(), "drivers": _drivers_count(), "freeC": round(du.free / GB)}
 
 
+class _DISPLAY_DEVICEW(ctypes.Structure):
+    _fields_ = [("cb", wintypes.DWORD), ("DeviceName", wintypes.WCHAR * 32), ("DeviceString", wintypes.WCHAR * 128),
+                ("StateFlags", wintypes.DWORD), ("DeviceID", wintypes.WCHAR * 128), ("DeviceKey", wintypes.WCHAR * 128)]
+
+
+_EDD_GET_DEVICE_INTERFACE_NAME = 0x1
+_DISPLAY_DEVICE_ACTIVE = 0x1
+
+
+def monitor_instance(text):
+    """The PnP instance id of a monitor, in one spelling for both places Windows gives it, upper case:
+    EnumDisplayDevices' interface path "\\\\?\\DISPLAY#XMIB015#5&1a2b3c&0&UID4353#{e6f07b5f-...}" and WmiMonitorID's
+    InstanceName "DISPLAY\\XMIB015\\5&1a2b3c&0&UID4353_0" both become "DISPLAY\\XMIB015\\5&1A2B3C&0&UID4353"."""
+    s = (text or "").strip()
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+        s = re.sub(r"#\{[0-9a-fA-F-]+\}$", "", s).replace("#", "\\")
+    s = re.sub(r"_\d+$", "", s)
+    return s.upper()
+
+
+def _monitors_of(device, enum=None):
+    """The monitors shown on a display (\\\\.\\DISPLAY1): their instance ids, active ones first. Two in mirror mode."""
+    enum = enum or ctypes.windll.user32.EnumDisplayDevicesW
+    out = []
+    for i in range(8):
+        dd = _DISPLAY_DEVICEW()
+        dd.cb = ctypes.sizeof(dd)
+        if not enum(device, i, ctypes.byref(dd), _EDD_GET_DEVICE_INTERFACE_NAME):
+            break
+        if dd.DeviceID and dd.StateFlags & _DISPLAY_DEVICE_ACTIVE:
+            out.append(monitor_instance(dd.DeviceID))
+    return out
+
+
 def displays():
-    """Connected displays with their real position (for screenshots) and refresh rate."""
+    """Connected displays with their real position (for screenshots), refresh rate and the monitors on them
+    ("mons": PnP instance ids, the same as pc_info's monitors[].inst, so each picture gets its own monitor's name)."""
     user32 = ctypes.windll.user32
     out = []
 
@@ -510,8 +556,13 @@ def displays():
         dm.dmSize = ctypes.sizeof(dm)
         user32.EnumDisplaySettingsW(mi.szDevice, -1, ctypes.byref(dm))  # ENUM_CURRENT_SETTINGS
         r = mi.rcMonitor
+        try:
+            mons = _monitors_of(mi.szDevice)
+        except Exception:
+            mons = []
         out.append({"device": mi.szDevice, "x": dm.dmPositionX, "y": dm.dmPositionY, "w": dm.dmPelsWidth, "h": dm.dmPelsHeight,
-                    "hz": dm.dmDisplayFrequency, "primary": bool(mi.dwFlags & 1), "lw": r.right - r.left, "lh": r.bottom - r.top})
+                    "hz": dm.dmDisplayFrequency, "primary": bool(mi.dwFlags & 1), "lw": r.right - r.left, "lh": r.bottom - r.top,
+                    "mons": mons})
         return True
     proto = ctypes.WINFUNCTYPE(ctypes.c_int, wintypes.HMONITOR, wintypes.HDC, ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
     user32.EnumDisplayMonitors(None, None, proto(cb), 0)
@@ -533,6 +584,16 @@ def screen_thumb(index=0, width=480):
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=70)
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _cap(size):
+    """A drive's size as people say it: 256 GB is "256 GB", not "0.3 TB"."""
+    size = size or 0
+    return f"{round(size / 1e12, 1):g} TB" if size >= 0.95e12 else f"{round(size / 1e9):d} GB"
+
+
+def _disk_label(d):
+    return " ".join(x for x in ((d.get("name") or "").strip(), _cap(d.get("size")) if d.get("size") else "") if x)
 
 
 def _build():
@@ -590,7 +651,8 @@ def _build():
         vendor = PNP_VENDORS.get((m.get("maker") or "").upper(), m.get("maker") or "")
         internal = conn.get(m["inst"]) in (6, 11, 13, 0x80000000, -2147483648)  # internal: LVDS, eDP, UDI embedded
         label = (m.get("name") or "").strip()
-        mons.append({"vendor": vendor, "name": label, "code": m.get("code"), "inches": diag, "internal": internal})
+        mons.append({"vendor": vendor, "name": label, "code": m.get("code"), "inches": diag, "internal": internal,
+                     "inst": monitor_instance(m.get("inst"))})
     batt = psutil.sensors_battery()
     inside = [m["inches"] for m in mons if m["internal"] and m["inches"]]
     ptype, pname = classify(r, batt is not None, min(inside) if inside else None)  # typeName: translated in _localize
@@ -603,6 +665,8 @@ def _build():
         vr = _gpu_vram(dgpu["name"])
         comps.append({"id": "gpu", "name": "Graphics", "title": _clean(dgpu["name"]),
                       "rows": ([[N_("Memory"), f"{vr} GB"]] if vr else []) + ([[N_("Integrated"), _clean(igpu["name"])]] if igpu else []) +
+                              # every other graphics card too (issue #33: a second card was not listed anywhere)
+                              [[N_("Other graphics"), _clean(g["name"])] for g in real if g is not dgpu and g is not igpu] +
                               [[N_("Driver"), dgpu.get("driver") or "–"]], "vram": vr})
     comps.append({"id": "ram", "name": "Memory", "title": f"{round(ram_total / GB)} GB {ram_type}".strip(),
                   "rows": [[N_("Speed"), f"{ram_speed} MT/s" if ram_speed else "–"],
@@ -610,13 +674,14 @@ def _build():
                            [N_("Modules"), _T("{n} of {slots} slots, free slots available" if slots > len(rams) else "{n} of {slots} slots",
                                               n=len(rams), slots=slots)]],
                   "slots": slots, "modules": len(rams)})
-    size = sysd.get("size") or 0
-    # 256 GB is "256 GB", not "0.3 TB"
-    cap = f"{round(size / 1e12, 1):g} TB" if size >= 0.95e12 else f"{round(size / 1e9):d} GB"
+    cap = _cap(sysd.get("size"))
     comps.append({"id": "ssd", "name": "Storage", "title": f"{sysd['name']} {cap}" if sysd.get("name") else _T("Disk {size}", size=cap),
                   "rows": [[N_("Type"), f"{sysd.get('media', '')} {sysd.get('bus', '')}".strip() or "–"],
                            [N_("Used on C:"), f"{round(du.used / GB)} GB"], [N_("Free on C:"), f"{round(du.free / GB)} GB"],
-                           [N_("Disks"), str(len(disks))]], "bar": round(du.used / du.total, 3) if du.total else 0})
+                           [N_("Disks"), str(len(disks))]] +
+                          # the other drives by name (issue #33: only the system drive was named)
+                          [[N_("Other drive"), _disk_label(d)] for d in disks if d is not sysd and d.get("name")],
+                  "bar": round(du.used / du.total, 3) if du.total else 0})
     if mons:
         comps.append({"id": "display", "name": "Displays", "title": _T("{n} displays" if len(mons) > 1 else "{n} display", n=len(mons)),
                       "rows": [[(N_("Internal") if m["internal"] else N_("External")), " ".join(x for x in (m["vendor"], m["name"] or m["code"], f'{m["inches"]}"' if m["inches"] else "") if x)] for m in mons],

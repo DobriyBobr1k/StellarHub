@@ -541,8 +541,6 @@
   "autopilot|on weekends": "по выходным",
   "on {date} at {time}": "{date} в {time}",
   "open an app": "открыть приложение",
-  "autopilot|Open app": "Открыть приложение",
-  "autopilot|Open it": "Открыть",
   "open the widget": "открыть виджет",
   "open {file}": "открыть {file}",
   "opened {file}": "открыт {file}",

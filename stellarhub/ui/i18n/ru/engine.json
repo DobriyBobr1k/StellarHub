@@ -70,5 +70,7 @@
   "Installing the update…": "Установка обновления…",
   "The update could not be installed. StellarHub will open again as it was.": "Не удалось установить обновление. StellarHub снова откроется в прежнем состоянии.",
   "The update could not be applied: this copy is not where it should be.": "Не удалось применить обновление: эта копия находится не там, где должна.",
-  "Windows protects this entry; it was left as is.": "Windows защищает эту запись; она оставлена без изменений."
+  "Windows protects this entry; it was left as is.": "Windows защищает эту запись; она оставлена без изменений.",
+  "Other graphics": "Другая видеокарта",
+  "Other drive": "Другой диск"
 }

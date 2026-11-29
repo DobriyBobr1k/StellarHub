@@ -190,6 +190,11 @@ let REAL = false;
 const realP = SH.apiReady.then(a => { REAL = !!a; if (REAL) { DB.clean = []; DB.startup = []; DB.services = []; DB.registry = []; DB.boots = []; DB.bios = null; DBX.apps = []; DBX.tweaks = []; DBX.removed = []; } return REAL; });
 const loaded = {};
 const last = { svcBackup: null, regBackup: null, prevAc: null, startupChanged: [] };
+/* every services backup made in this session (Apply, Optimize everything), oldest first: "Windows defaults" in the
+   Services tab undoes them newest first, which puts each service back as it was when StellarHub opened (its delayed
+   start and running state too). A fresh read takes each service's start type as it is now, so it can't tell that. */
+const svcBids = [];
+const dropBid = b => { const i = svcBids.indexOf(b); if (i >= 0) svcBids.splice(i, 1); };
 /* engine call: if administrator rights are needed it says so (without nagging) and stops */
 async function eng(fn, ...a) {
   const r = await SH.engine('optimizer', fn, ...a);
@@ -583,6 +588,8 @@ async function runPlan(el, steps) {
   await wait(520);
   $('#optState', el).textContent = t('Working…'); $('#optSub', el).textContent = t('You can keep using your PC in the meantime.'); $('.ring', el).classList.add('scanning');
   let freed = 0; const log = [];
+  /* Undo changes undoes this run only: what an earlier run changed (and was kept) is not put back by it */
+  last.startupChanged = []; last.svcBackup = null; last.prevAc = null;
   for (const s of steps) {
     const ph = $(`.phase[data-ph="${s.id}"]`, right); if (!ph) continue; ph.classList.add('run');
     const k = steps.indexOf(s); act.progress(k / steps.length, s.t);
@@ -590,7 +597,7 @@ async function runPlan(el, steps) {
     if (s.admin && !state.admin) { msg.textContent = t('Skipped: needs administrator mode'); ph.classList.remove('run'); ph.classList.add('skip'); log.push(['skip', s.t]); await wait(260); continue; }
     if (REAL) {
       try { const r = await realStep(s, msg, setP); if (r && r.freed !== undefined) { freed += r.freed; const f = $('#optFreed', el); if (f) f.textContent = t('{size} freed', { size: gb(freed) }); } log.push(['ok', r && r.log || s.t]); }
-      catch (e) { msg.textContent = t("Couldn't do it: {error}", { error: e.message }); ph.classList.remove('run'); ph.classList.add('skip'); log.push(['skip', `${s.t}: ${e.message}`]); continue; }
+      catch (e) { msg.textContent = t("Couldn't do it: {error}", { error: e.message }); ph.classList.remove('run'); ph.classList.add('skip'); log.push(['skip', s.t, t("Couldn't do it: {error}", { error: e.message })]); continue; }
       setP(1); ph.classList.remove('run'); ph.classList.add('done');
       anim($('.ph-dot', ph), [{ transform: 'scale(.4)' }, { transform: 'scale(1.35)', offset: .5 }, { transform: 'scale(1)' }], { d: 420 });
       continue;
@@ -611,14 +618,14 @@ async function runPlan(el, steps) {
   $('.ring', el).classList.remove('scanning');
   const gained = bootSaved() - before.boot;
   score = REAL ? calcScore() : Math.min(96, 64 + Math.round(freed / 1e9 * 1.2) + Math.round(gained * 1.1) + (DB.perf.ac === 'best' ? 3 : 0) + (servicePending('bal').length ? 0 : 3));
-  if (REAL) SH.logActivity(t('Optimization complete'), { sub: t('{size} freed', { size: gb(freed) }), ic: 'sparkle', go: 'optimizer', tab: 'overview' });
+  if (REAL) SH.logActivity(t('Optimization complete'), { sub: t('{size} freed', { size: gb(freed) }), ic: 'sparkle', go: 'optimizer', tab: 'overview', x: { k: 'freed', b: freed } });
   lastRun = { freed, gained, log };
   SH.rollNumber($('#optScore', el), score); paintRing(el);
   await wait(450);
   ovMode = 'done';
   swap(right, `<h4 class="pan-h">${t('Done')} <em>${t('just now')}</em></h4>
     <div class="result"><div><b class="big" id="rFreed">0</b><span>${t('GB freed')}</span></div><div><b class="big" id="rBoot">0</b><span>${t('seconds faster boot')}</span></div></div>
-    <div class="rows res-log">${log.map(([k, line]) => `<div class="row"><span class="ri ${k}">${ic(k === 'ok' ? 'check' : 'shield')}</span><span class="rt"><b>${esc(line)}</b><span>${k === 'ok' ? t('Done') : t('Skipped: turn on administrator mode to do it')}</span></span></div>`).join('')}</div>
+    <div class="rows res-log">${log.map(([k, line, why]) => `<div class="row"><span class="ri ${k}">${ic(k === 'ok' ? 'check' : 'shield')}</span><span class="rt"><b>${esc(line)}</b><span>${k === 'ok' ? t('Done') : esc(why || t('Skipped: turn on administrator mode to do it'))}</span></span></div>`).join('')}</div>
     <div class="plan-acts"><button class="btn sec" id="optUndo">${ic('undo')}${t('Undo changes')}</button><button class="btn ghost" id="optBack">${t('Back to overview')}</button></div>`, () => {
     SH.countUp($('#rFreed', right), freed / 1e9, 1100, 1); SH.countUp($('#rBoot', right), gained, 1100, 1);
     $$('.res-log .row', right).forEach((r, i) => anim(r, [{ opacity: 0, transform: 'translate3d(0,8px,0)' }, { opacity: 1, transform: 'none' }], { d: 380, delay: 200 + i * 60, e: EASE.spring }));
@@ -660,7 +667,7 @@ async function realStep(s, msg, setP) {
     const r = await eng('services_apply', changes);
     /* no backup could be saved: nothing was changed (not "adjusted"), and there is nothing to undo */
     if (!r || (r.ok === false && !r.backup)) throw new Error((r && r.error) || t("Nothing was changed: the backup of the services couldn't be saved."));
-    last.svcBackup = r.backup; await load('services', true);
+    last.svcBackup = r.backup; if (r.backup) svcBids.push(r.backup); await load('services', true);
     msg.textContent = r.ok ? t('{n} services adjusted', { n: sv.length }) : t("{n} services adjusted (one didn't accept the change)", { n: sv.length }); return { log: t('Services: {n} adjusted', { n: sv.length }) };
   }
   if (s.id === 'power') {
@@ -686,7 +693,8 @@ async function undo(el, btn) {
       last.startupChanged = [];
       let svc = false;
       if (last.svcBackup) { phase(t('Restoring services…'));
-        try { await engJob('services_undo_job', [last.svcBackup], { onProgress: m => { if (m.text && m.kind === 'progress') sub.textContent = m.text; } }); last.svcBackup = null; svc = true; } catch (e) { errs.push(t('services')); } }
+        try { const r = await engJob('services_undo_job', [last.svcBackup], { onProgress: m => { if (m.text && m.kind === 'progress') sub.textContent = m.text; } }); svc = true;
+          if (r && r.ok === false) errs.push(t('services')); else { dropBid(last.svcBackup); last.svcBackup = null; } } catch (e) { errs.push(t('services')); } }
       if (last.prevAc && last.prevAc !== DB.perf.ac) { try { Object.assign(DB.perf, await eng('perf_set', 'ac', last.prevAc)); } catch (e) { errs.push(t('power mode')); } }
       if (svc) { phase(t('Checking again…')); await load('services', true).catch(() => {}); }
       score = calcScore(); SH.rollNumber($('#optScore', el), score);
@@ -758,7 +766,7 @@ function renderClean(el) {
     <div class="cl-list">${cols.map(col => `<div class="cl-col">${col.map(g => `<div class="cl-g" data-asm><div class="cl-gh"><button class="check grp" data-ga="${esc(g)}" aria-label="${esc(t('Select all in {group}', { group: g }))}">${ic('check')}</button><span>${esc(g)}</span><em data-g="${esc(g)}"></em></div>${DB.clean.filter(c => c.g === g).map(c => `
       <div class="cl-it${c.rows && c.id === 'user_temp' ? ' open' : ''}" data-id="${c.id}">
         <div class="cl-row"><button class="check" aria-label="${esc(c.label)}">${ic('check')}</button>
-          <div class="rt"><b>${esc(c.label)}${c.busy ? ` <span class="chip warn">${t('Open')}</span>` : ''}${c.admin && !state.admin ? ` <span class="chip">${t('Administrator')}</span>` : ''}</b><span>${esc(c.desc)}</span></div>
+          <div class="rt"><b>${esc(c.label)}${c.busy ? ` <span class="chip warn">${tc('Open')}</span>` : ''}${c.admin && !state.admin ? ` <span class="chip">${t('Administrator')}</span>` : ''}</b><span>${esc(c.desc)}</span></div>
           <span class="cl-size"></span><button class="iconbtn cl-x" aria-label="${t('Show details')}">${ic('chevd')}</button></div>
         <div class="cl-det"><div><div class="cl-det-in">${detHTML(c)}</div></div></div>
         <div class="cl-prog"><span></span></div></div>`).join('')}</div>`).join('')}</div>`).join('')}</div></div>`;
@@ -882,7 +890,7 @@ function renderClean(el) {
     if (!r.cancelled) bar.style.transform = 'scaleX(1)';
     if (!act.end(r.cancelled ? { cancelled: true } : { ok: true, summary: t('{size} freed', { size: gb(freed) }) }))
       SH.toast(r.cancelled ? t('Stopped. Freed {size}.', { size: gb(freed) }) : t('Freed {size}.', { size: gb(freed) }), r.cancelled ? {} : { kind: 'success' });
-    if (REAL) SH.logActivity(r.cancelled ? t('Cleanup stopped') : t('Cleanup done'), { sub: t('{size} freed', { size: gb(freed) }), ic: 'broom', go: 'optimizer', tab: 'clean' });
+    if (REAL) SH.logActivity(r.cancelled ? t('Cleanup stopped') : t('Cleanup done'), { sub: t('{size} freed', { size: gb(freed) }), ic: 'broom', go: 'optimizer', tab: 'clean', x: { k: 'freed', b: freed } });
   });
   rendered.clean = sync;
 }
@@ -978,6 +986,7 @@ function renderStartup(el) {
     const rv = reviewStartup(); if ($('#stHint', el)) $('#stHint', el).textContent = rv.length ? t('{name} ({n}) is the heaviest at startup.', { name: rv[0].name, n: rv[0].count || 1 }) : bootSaved() > .1 ? t('About {s} s less than before.', { s: fmt1(bootSaved()) }) : t('Nothing is weighing it down much.');
   };
   draw(true); upd(); startupIcons(list);
+  const flipping = new Set();
   list.addEventListener('click', e => {
     const row = e.target.closest('.st-it'); if (!row) return; const s = DB.startup.find(x => x.id === row.dataset.id);
     if (e.target.closest('.st-loc')) { if (REAL) eng('open_location', s.target).then(ok => { if (!ok) SH.toast(t('That location no longer exists.')); }).catch(() => {}); else SH.toast(t('Opening the location works inside the app.')); return; }
@@ -985,8 +994,12 @@ function renderStartup(el) {
     if (!tg) { if (e.target.closest('.st-r')) { row.classList.toggle('open'); open.has(s.id) ? open.delete(s.id) : open.add(s.id); } return; }
     if ((s.origin === 'service' || s.hklm || s.path.startsWith('HKLM')) && !state.admin && !SH.requireAdmin(t('to change what starts for all users.'), { resume: { action: 'optimizer.startup', args: { id: s.id, on: !s.on } } })) return;
     if (s.locked) { SH.toast(t("A Windows policy controls this app; it can't be changed from here."), { kind: 'unavailable' }); return; }
+    /* one change per app at a time: a second click while Windows is still answering would send the same change
+       again (s.on only flips when it answers) and say it twice */
     const flip = async want => {
-      if (REAL) { try { await eng('startup_set', s.ids || [s.id], want); } catch (err) { SH.toast(`${s.name}: ${err.message}`, { kind: 'error' }); return false; } }
+      if (flipping.has(s.id)) return false; flipping.add(s.id);
+      try { if (REAL) { try { await eng('startup_set', s.ids || [s.id], want); } catch (err) { SH.toast(`${s.name}: ${err.message}`, { kind: 'error' }); return false; } } }
+      finally { flipping.delete(s.id); }
       s.on = want; draw(false); upd(); refresh('overview'); return true;
     };
     flip(!s.on).then(ok => {
@@ -1049,9 +1062,12 @@ function renderServices(el) {
     SH.toast(t('Restoring services…'), g);
     try {
       if (REAL) {
-        await engJob('services_undo_job', [bid], { bg: true, label: t('Restoring services…'), onProgress: m => { if (m.kind === 'progress' && m.text) SH.toast(m.text, g); } });
+        const r = await engJob('services_undo_job', [bid], { bg: true, label: t('Restoring services…'), onProgress: m => { if (m.kind === 'progress' && m.text) SH.toast(m.text, g); } });
         SH.toast(t('Checking again…'), g);
         await load('services', true);
+        /* a service Windows didn't put back ({ ok: false, failed }, not thrown): named, and its backup kept */
+        if (r && r.ok === false) throw new Error(t('Undone, except: {list}.', { list: (r.failed || []).join(', ') }));
+        dropBid(bid);
       } else { await wait(900); DB.services.forEach(s => s.cur = s.orig); }
       SH.toast(t('Services restored.'), { group: 'svUndo' });
     } catch (e) { SH.toast(e.message, { group: 'svUndo', kind: 'error' }); }
@@ -1066,7 +1082,7 @@ function renderServices(el) {
       if (REAL) {
         let r; try { r = await eng('services_apply', { ...want }); } catch (e) { SH.toast(e.message, { kind: 'error' }); return; }
         if (r && r.ok === false && !r.backup) { SH.toast(r.error || t("Nothing was changed: the backup of the services couldn't be saved."), { ms: 9000, kind: 'error' }); return; }
-        Object.keys(want).forEach(k => delete want[k]); const bid = r.backup;
+        Object.keys(want).forEach(k => delete want[k]); const bid = r.backup; if (bid) svcBids.push(bid);
         busyBtn(ap, t('Checking again…'));
         try { await load('services', true); } catch (e) { SH.toast(t("Couldn't refresh from Windows: {error}", { error: e.message }), { kind: 'error' }); }
         SH.logActivity(t('{n} services adjusted', { n: ids.length }), { ic: 'service', go: 'optimizer', tab: 'services' });
@@ -1081,7 +1097,9 @@ function renderServices(el) {
     if (busy) return;
     const rb = $('#svReset', el);
     Object.keys(want).forEach(k => delete want[k]); $$('.sv-pr', el).forEach(x => x.classList.toggle('on', x.dataset.v === 'none')); prof = 'none';
-    const changed = DB.services.filter(s => s.cur !== s.orig);
+    /* in the app: the backups of this session's changes (a fresh read after Apply takes the new start types as the
+       original ones, so comparing with them found nothing to undo); in sample mode the start types it opened with */
+    const changed = REAL ? svcBids.slice() : DB.services.filter(s => s.cur !== s.orig);
     if (changed.length && REAL && !state.admin && !SH.requireAdmin(t('to change how Windows services start.'))) { draw(false); return; }
     let ok = true;
     if (changed.length) {
@@ -1089,8 +1107,14 @@ function renderServices(el) {
       lockSv(true); busyBtn(rb, t('Restoring…'));
       try {
         if (REAL) {
-          const ch = {}; changed.forEach(s => ch[s.id] = s.orig);
-          try { const rr = await eng('services_apply', ch); if (rr && rr.ok === false && !rr.backup) throw new Error(rr.error || t("Nothing was changed: the backup of the services couldn't be saved.")); busyBtn(rb, t('Checking again…')); await load('services', true); } catch (e) { ok = false; SH.toast(e.message, { kind: 'error' }); }
+          try {
+            for (const bid of changed.reverse()) {
+              const rr = await engJob('services_undo_job', [bid], { bg: true, label: t('Restoring services…'), onProgress: m => { if (m.kind === 'progress' && m.text) busyBtn(rb, m.text); } });
+              dropBid(bid); if (last.svcBackup === bid) last.svcBackup = null;
+              if (rr && rr.ok === false) throw new Error(t('Undone, except: {list}.', { list: (rr.failed || []).join(', ') }));
+            }
+          } catch (e) { ok = false; SH.toast(e.message, { kind: 'error' }); }
+          busyBtn(rb, t('Checking again…')); await load('services', true).catch(() => {});
         } else { await wait(900); DB.services.forEach(s => s.cur = s.orig); }
       } finally { lockSv(false); freeBtn(rb); }
     }
@@ -1119,9 +1143,12 @@ function renderRegistry(el) {
     regBusy = true; let ok = false;
     try {
       if (REAL) {
-        await engJob('registry_undo_job', [bid], { bg: true, label: t('Restoring registry entries…'), onProgress: m => { if (m.kind === 'progress' && m.text) say(m.text); } });
-        if (last.regBackup === bid) last.regBackup = null;
+        const r = await engJob('registry_undo_job', [bid], { bg: true, label: t('Restoring registry entries…'), onProgress: m => { if (m.kind === 'progress' && m.text) say(m.text); } });
+        /* an entry Windows didn't take back ({ ok: false }, not thrown): said, and the backup stays offered */
+        const part = r && r.ok === false;
+        if (!part && last.regBackup === bid) last.regBackup = null;
         say(t('Checking again…')); await rescan();
+        if (part) throw new Error(t('It did not work: {msg}', { msg: t('Windows did not accept some of them.') }));
       } else { await wait(900); say(t('Checking again…')); await wait(500); }
       regDone = false; ok = true;
     } catch (e) { SH.toast(e.message, { kind: 'error' }); }
@@ -1169,7 +1196,7 @@ function renderRegistry(el) {
           for (const row of $$('.rg-it', el).filter(x => sel.has(x.dataset.k))) { anim(row, [{ opacity: 1, transform: 'none' }, { opacity: .25, transform: 'translate3d(18px,0,0)' }], { d: 260 }); }
           busyBtn(b, t('Checking again…')); await wait(260);
           await rescan(); regDone = !regCount();
-          SH.logActivity(t('{n} registry entries fixed', { n: r.fixed }), { sub: t('with a .reg backup'), ic: 'reg', go: 'optimizer', tab: 'registry' });
+          SH.logActivity(t('{n} registry entries fixed', { n: r.fixed }), { sub: t('with a .reg backup'), ic: 'reg', go: 'optimizer', tab: 'registry', x: { k: 'fixed', n: r.fixed || 0 } });
           const g = { group: 'rgUndo', ms: 120000 };
           const nf = (r.failed || []).length, first = nf ? String(r.failed[0]) : '';
           const msg = !nf ? t('{n} entries fixed.', { n: r.fixed }) : !r.fixed ? t("Nothing was fixed: {error}", { error: first }) : t("{n} fixed; {failed} couldn't be fixed. First one: {error}", { n: r.fixed, failed: nf, error: first });
@@ -1229,7 +1256,7 @@ function renderRepair(el) {
     if (st !== 'run') return { bar: 1, indet: false, main: st === 'err' ? t('Stopped with an error') : t('Finished'), sub: '', pct: '', el: t('Took {time}', { time: clock(elapsed) }) };
     const quiet = i.quiet != null ? i.quiet : (Date.now() - i.lastOut) / 1000;
     const det = i.hasPct || !STREAMED.has(id);
-    return { bar: i.pct || 0, indet: !det, pct: i.hasPct ? `${SH.fmtInt(Math.floor((i.pct || 0) * 100))}%` : '',
+    return { bar: i.pct || 0, indet: !det, pct: i.hasPct ? SH.fmtPct(Math.floor((i.pct || 0) * 100)) : '',
       main: quiet >= 12 ? t('Still working. No new output for {time}; long checks are often quiet for a while.', { time: clock(quiet) }) : (i.live || t('Working…')),
       sub: i.act && quiet >= 12 ? t('Windows log: {line}', { line: i.act }) : (quiet >= 12 && i.live ? i.live : ''),
       el: t('Elapsed {time}', { time: clock(elapsed) }) };
@@ -1303,7 +1330,7 @@ function renderRepair(el) {
       const failed = err || (res && res.error);
       finish(failed);
       if (res && res.error && !err) { SH.toast(res.error, { ms: 9000, kind: 'error' }); return; }
-      if (!err) { SH.logActivity(t('{name}: done', { name: r.t }), { ic: r.ic, go: 'optimizer', tab: 'repair' }); SH.toast(r.reboot ? t('{name}: done. Restart to finish.', { name: r.t }) : t('{name}: done.', { name: r.t }), { kind: res && res.code ? 'warning' : 'success' }); }
+      if (!err) { SH.logActivity(t('{name}: done', { name: r.t }), { ic: r.ic, go: 'optimizer', tab: 'repair', x: { k: 'fixed', n: 1 } }); SH.toast(r.reboot ? t('{name}: done. Restart to finish.', { name: r.t }) : t('{name}: done.', { name: r.t }), { kind: res && res.code ? 'warning' : 'success' }); }
       else if (!err.needAdmin) SH.sound('error');
       return;
     }
@@ -1492,8 +1519,11 @@ function renderDebloat(el, ctx) {
       const x = twBy(tu.dataset.tu); if (!x) return;
       if (x.admin && !state.admin && !SH.requireAdmin(t('to change settings for all users.'))) return;
       SH.sound('undo'); busyBtn(tu, t('Undoing…'));
-      if (REAL) { try { await engD('tweak_undo', x.id); } catch (err) { freeBtn(tu); if (!err.needAdmin) SH.toast(err.message, { kind: 'error' }); return; } await reload('dbTweaks'); }
+      let r = null;
+      if (REAL) { try { r = await engD('tweak_undo', x.id); } catch (err) { freeBtn(tu); if (!err.needAdmin) SH.toast(err.message, { kind: 'error' }); return; } await reload('dbTweaks'); }
       else { await wait(400); x.state = 'on'; x.ours = false; x.vals.forEach(v => { v.now = null; }); draw(); }
+      /* a value Windows didn't take back: the engine keeps its backup and says so (ok false, never thrown) */
+      if (r && r.ok === false) { SH.toast(t("Windows didn't accept the change: {error}", { error: (r.errors || [])[0] || '' }), { kind: 'error' }); return; }
       SH.toast(t('{name}: back as it was.', { name: x.t }));
       if (REAL) SH.logActivity(t('Debloat setting undone'), { sub: x.t, ic: 'undo', go: 'optimizer', tab: 'debloat' });
       return;
@@ -1640,7 +1670,7 @@ function renderDebloat(el, ctx) {
     const un = $('#dbUndoRun', ov); if (un) un.addEventListener('click', async () => {
       SH.sound('undo'); busyBtn(un, t('Undoing…')); const errs = [];
       for (const id of ranTw) { const x = twBy(id) || { t: id };
-        if (REAL) { try { await engD('tweak_undo', id); } catch (err) { errs.push(x.t); } } else { x.state = 'on'; x.ours = false; } }
+        if (REAL) { try { const r = await engD('tweak_undo', id); if (!r || r.ok === false) errs.push(x.t); } catch (err) { errs.push(x.t); } } else { x.state = 'on'; x.ours = false; } }
       for (const a of ranApps) {
         if (a.restore === 'none') { errs.push(a.label); continue; }
         if (REAL) { try { const r = await jobD('reinstall', [a.name]); if (!r || !r.ok) errs.push(a.label); } catch (err) { errs.push(a.label); } }

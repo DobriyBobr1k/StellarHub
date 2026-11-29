@@ -3,6 +3,7 @@ one-time file migration that has to happen before the first read. Nothing here t
 import glob
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -16,7 +17,7 @@ _lock = threading.Lock()  # one read-modify-write of the file at a time
 # exclusions, test results), not preferences
 KEEP_ON_RESET = ("autopilotRoutines", "autopilotLog", "autopilotSchema", "autopilotNotify", "activity", "pending",
                  "hangarKits", "updIgnored", "updSchedule", "cleanExclusions", "testerKbMissing", "cpsBest", "uiPort",
-                 "language")
+                 "language", "trustedAutostart", "profiles")
 
 # the choices the installer may write with --setup key=value, and their type
 SETUP_KEYS = {"language": str, "startWithWindows": bool, "alwaysAdmin": bool, "widgetWasOpen": bool, "autoUpdate": bool}
@@ -170,6 +171,191 @@ def valid_import(data):
     return isinstance(data, dict)
 
 
+# what an imported settings file never brings in: the auto-starts the user marked as safe (a settings file shared with an
+# exe whose hash its author knows would have that exe trusted without a word), and what belongs to this PC or mirrors
+# Windows' own state, which only its own switch changes: the interface's port (the page's storage belongs to it), the
+# widget's place on this PC's screens, "open with Windows" (the next start wrote the Run entry from it) and "always
+# open as administrator" (the next start asked Windows for administrator rights) and whether that was offered yet.
+# The user's current values for these stay as they are.
+IMPORT_SKIP = ("trustedAutostart", "uiPort", "widgetPos", "startWithWindows", "alwaysAdmin", "adminAsked")
+
+
+def import_filter(data):
+    """The part of an imported settings object that is applied: everything but IMPORT_SKIP."""
+    return {k: v for k, v in data.items() if k not in IMPORT_SKIP}
+
+
+# ---------------------------------------------------------------- "Mark as safe" (Privacy & Security > Auto-starts)
+TRUST_KEY = "trustedAutostart"
+TRUST_MAX = 200
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_TRUST_TEXT = (("name", 260), ("where", 2048), ("cmd", 8192), ("kind", 16))
+
+
+def trusted_autostart(value):
+    """The auto-starts the user marked as safe, as saved in the file (which any program of the user's can edit): only
+    well-formed entries, at most TRUST_MAX, every text bounded, no duplicates. Each entry names the item (`id`), the
+    file it runs (`path`) and that file's SHA-256 or, for a signed file, its Authenticode signer; an entry without
+    them is dropped (it could never match anything). An item that starts a launcher also has `bind` and `via` (see
+    engine/privacy.py, "Mark as safe")."""
+    out, seen = [], set()
+    if not isinstance(value, list):
+        return out
+    for x in value[:TRUST_MAX * 4]:
+        if not isinstance(x, dict):
+            continue
+        iid, path = x.get("id"), x.get("path")
+        if not (isinstance(iid, str) and 0 < len(iid) <= 2048 and isinstance(path, str) and 0 < len(path) <= 1024):
+            continue
+        e = {"id": iid, "path": path}
+        sha, signer = x.get("sha256"), x.get("signer")
+        if isinstance(sha, str) and _HEX64.match(sha.lower()):
+            e["sha256"] = sha.lower()
+        elif isinstance(signer, str) and 0 < len(signer.strip()) <= 512:
+            e["signer"] = signer
+        else:
+            continue
+        # what a launcher runs (powershell.exe -File x.ps1): "script" (path and sha256 are the script's) or "inline"
+        # (sha256 is the command's), always with "via", the launchers' fingerprint; anything else is dropped
+        bind, via = x.get("bind"), x.get("via")
+        if bind is not None or via is not None:
+            if bind not in ("script", "inline") or "sha256" not in e or not (isinstance(via, str) and _HEX64.match(via)):
+                continue
+            e["bind"], e["via"] = bind, via
+        bad = False
+        for k, n in _TRUST_TEXT:
+            v = x.get(k, "")
+            if not isinstance(v, str) or len(v) > n:
+                bad = True
+                break
+            e[k] = v
+        if bad:
+            continue
+        at = x.get("at")
+        e["at"] = float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= at < 1e11 else 0.0
+        key = (iid, path.lower(), e.get("sha256") or "", e.get("signer") or "")
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(e)
+        if len(out) >= TRUST_MAX:
+            break
+    return out
+
+
+def trusted_get():
+    """The trust list as it is in the file right now (validated)."""
+    return trusted_autostart(get().get(TRUST_KEY))
+
+
+def trusted_edit(change):
+    """Reads the trust list, passes it to change(list) -> new list, and saves that (validated again), as one step
+    under the file's lock. Returns the saved list, or None when the file can't be read or written right now (it is
+    never overwritten with less)."""
+    with _lock:
+        try:
+            data = load_strict()
+        except OSError:
+            return None
+        new = trusted_autostart(change(trusted_autostart(data.get(TRUST_KEY))))
+        data[TRUST_KEY] = new
+        try:
+            write_json(config.SETTINGS, data)
+        except OSError:
+            return None
+    return new
+
+
+# ---------------------------------------------------------------- 3.0.0 settings, as the engine reads them
+# The interface has the same defaults and checks (ui/js/core.js DEFAULTS, ENUM, SHAPE). settings.json is a file any program
+# of the user's can edit, so every reader goes through these: a wrong type falls back to the default, never raises.
+COLOR_MODES = ("system", "light", "dark")   # colorMode (Light mode). NOT lightMode: that one is "Lighter effects"
+PROFILE_NAMES = ("normal", "gaming", "quiet")
+PROFILE_APPS_MAX = 30
+_PROFILE_EXE = re.compile(r"^[\w .()+-]{1,64}\.exe$", re.I)
+_POWER = {"gaming": ("best", "keep"), "quiet": ("efficiency", "keep")}
+PROFILE_DEFAULTS = {
+    "gaming": {"power": "best", "apps": [], "reopen": True, "mute": True, "gameMode": True, "calm": True, "lite": False},
+    "quiet": {"power": "efficiency", "apps": [], "reopen": True, "mute": False, "gameMode": False, "calm": False, "lite": True},
+}
+
+
+def _dict(s):
+    return s if isinstance(s, dict) else {}
+
+
+def color_mode(s):
+    """'system' (Match Windows, the default), 'light' or 'dark'."""
+    v = _dict(s).get("colorMode")
+    return v if v in COLOR_MODES else "system"
+
+
+def health_history_on(s):
+    """Health over time records (Settings > Data > Health history): on unless turned off."""
+    return _dict(s).get("healthHistory", True) is not False
+
+
+def weekly_report_on(s):
+    """The weekly report (Settings > General): its own switch once the user chose; before that, off only for someone who
+    had turned off Scheduled Tasks' weekly notification, which the report replaces (core.js loadSettings does the same)."""
+    s = _dict(s)
+    v = s.get("weeklyReport")
+    if isinstance(v, bool):
+        return v
+    return _dict(s.get("autopilotNotify")).get("weekly", True) is not False
+
+
+def weekly_day(s):
+    """The report's day, Scheduled Tasks' day picker (autopilotNotify.weeklyDay): 0 Monday … 6 Sunday (the default)."""
+    v = _dict(_dict(s).get("autopilotNotify")).get("weeklyDay", 6)
+    if isinstance(v, bool):
+        return 6
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return 6
+    return v if 0 <= v <= 6 else 6
+
+
+def profile_apps(value):
+    """A profile's "Close these apps" list as saved: at most PROFILE_APPS_MAX entries {exe, name}, exe a bare file name
+    (no folder) ending in .exe, no duplicates. Shape only: what may never be closed is engine/profiles.py's to refuse."""
+    out, seen = [], set()
+    if not isinstance(value, list):
+        return out
+    for x in value[:PROFILE_APPS_MAX * 4]:
+        if not isinstance(x, dict):
+            continue
+        exe, name = x.get("exe"), x.get("name", "")
+        if not isinstance(exe, str) or not _PROFILE_EXE.match(exe) or exe.lower() in seen:
+            continue
+        if not isinstance(name, str):
+            name = ""
+        seen.add(exe.lower())
+        out.append({"exe": exe, "name": name.strip()[:80] or exe[:-4]})
+        if len(out) >= PROFILE_APPS_MAX:
+            break
+    return out
+
+
+def profiles_config(s):
+    """What each profile does (Settings > Profiles): the saved "profiles" object over PROFILE_DEFAULTS, field by field;
+    a wrong type or an unknown value keeps the default."""
+    saved = _dict(_dict(s).get("profiles"))
+    out = {}
+    for name, d in PROFILE_DEFAULTS.items():
+        got = _dict(saved.get(name))
+        p = dict(d, apps=[])
+        for k, v in d.items():
+            if isinstance(v, bool) and isinstance(got.get(k), bool):
+                p[k] = got[k]
+        if got.get("power") in _POWER[name]:
+            p["power"] = got["power"]
+        p["apps"] = profile_apps(got.get("apps"))
+        out[name] = p
+    return out
+
+
 # ---------------------------------------------------------------- the installer's --setup key=value
 def parse_setup(pairs):
     """Only the keys in SETUP_KEYS are accepted; anything else is ignored."""
@@ -185,9 +371,14 @@ def parse_setup(pairs):
 
 def apply_setup(changes):
     """Writes the installer's choices (it runs as the user who installs, not elevated, so they land in their
-    profile). False when the file could not be written."""
+    profile). False when the file could not be read or written: a settings.json the antivirus or a backup holds for a
+    moment read as empty, and an upgrade then replaced every setting with the installer's few (never overwrite it
+    with less; a damaged one is kept aside by load_strict)."""
     with _lock:
-        data = read()
+        try:
+            data = load_strict()
+        except OSError:
+            return False
         data.update(changes)
         try:
             write_json(config.SETTINGS, data)

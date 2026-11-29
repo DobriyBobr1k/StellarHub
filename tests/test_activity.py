@@ -35,6 +35,7 @@ globalThis.chrome = { webview: {} };
 const api = new Proxy({}, { get: (_, name) => name === 'then' ? undefined : (...a) => { calls.push([name, ...a]); return name === 'engine_job' ? { ok: true, id: 'j' + calls.length } : true; } });
 globalThis.pywebview = { api };
 globalThis.SH = { t: (s, v) => v ? s.replace(/\{(\w+)\}/g, (m, k) => k in v ? v[k] : m) : s };
+SH.tc = (ctx, s, v) => SH.t(s, v);   /* i18n.js's word in a context (the toast's View) */
 """
 LOAD = r"""
 eval(require('fs').readFileSync(process.env.CORE_JS, 'utf8'));
@@ -66,7 +67,7 @@ class Registry(unittest.TestCase):
         self.assertEqual(out["of"]["key"], "dups")          # the newest one is shown
         self.assertEqual(out["of"]["count"], 2)
         self.assertEqual(out["pct"], "")                    # not measurable yet
-        self.assertEqual(out["apct"], "38 %")
+        self.assertEqual(out["apct"], "38%")                # English: no space before % (SH.fmtPct)
         self.assertTrue(out["same"])                        # the same key is the same activity
         self.assertEqual(out["n"], 2)
         self.assertTrue(out["busy"])
@@ -636,7 +637,7 @@ class OnDemand(unittest.TestCase):
             keys |= {k for k in re.findall(r"(?<![\w.])(?:SH\.t|t|T)\('((?:[^'\\]|\\.)*)'", src)
                      if re.search(r"Last (analysis|check|scan): \{when\}|Not (analyzed|checked) yet|Analyze automatically|These results are from then|^Check now looks|^The check reads|See what takes up space", k)}
         self.assertGreaterEqual(len(keys), 15)
-        for lang in ("es", "pt", "it", "fr", "zh", "ja"):
+        for lang in ("es", "pt", "it", "fr", "zh", "ja", "ru"):
             d = {}
             for f in os.listdir(os.path.join(UI, "i18n", lang)):
                 with open(os.path.join(UI, "i18n", lang, f), "rb") as fh:

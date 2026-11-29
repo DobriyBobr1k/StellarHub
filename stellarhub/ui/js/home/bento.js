@@ -206,7 +206,9 @@ function mount(el, ctx) {
   tiles.forEach(t => {
     t.b.addEventListener('pointermove', e => {
       if (SH.effInt() === 'min') return;
-      const r = t.b.getBoundingClientRect(); const nx = (e.clientX - r.left) / r.width * 2 - 1, ny = (e.clientY - r.top) / r.height * 2 - 1;
+      /* clamped: a tile being stretched (js/glassfx.js) keeps the pointer captured, so it may be past the edge */
+      const r = t.b.getBoundingClientRect(), cl = v => Math.max(-1, Math.min(1, v));
+      const nx = cl((e.clientX - r.left) / r.width * 2 - 1), ny = cl((e.clientY - r.top) / r.height * 2 - 1);
       const big = r.width > 260 ? .6 : 1;
       t.rx.t = -ny * 7 * big; t.ry.t = nx * 9 * big; t.lift.t = 1;
       t.b.style.setProperty('--mx', ((nx + 1) * 50).toFixed(1) + '%'); t.b.style.setProperty('--my', ((ny + 1) * 50).toFixed(1) + '%');
@@ -215,7 +217,8 @@ function mount(el, ctx) {
     t.b.addEventListener('pointerleave', () => { t.b.classList.remove('hot'); t.rx.t = 0; t.ry.t = 0; t.lift.t = 0; if (t.b.dataset.comp === 'gpu') gfan.boost.t = 0; });
     t.b.addEventListener('click', () => ctx.openComponent(t.b.dataset.comp, t.b));
     t.b.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ctx.openComponent(t.b.dataset.comp); } });
-    t.b.addEventListener('pointerdown', () => anim(t.b, [{ transform: 'scale(1)' }, { transform: 'scale(.97)', offset: .4 }, { transform: 'scale(1)' }], { d: 320, e: EASE.out }));
+    /* with Liquid glass on (js/glassfx.js) the press is its own */
+    t.b.addEventListener('pointerdown', e => !(SH.glassfx && SH.glassfx.took(e)) && anim(t.b, [{ transform: 'scale(1)' }, { transform: 'scale(.97)', offset: .4 }, { transform: 'scale(1)' }], { d: 320, e: EASE.out }));
   });
   offs.push(SH.tele.on(read)); read();
   barEl = {};
@@ -257,7 +260,7 @@ function read() {
   set('cpu', v.cpu); set('freq', v.cpuFreq, fmt1); set('ctemp', v.cpuTemp);
   const ct = $('[data-l="ctemp"]', root); if (ct) ct.parentElement.title = nil(v.cpuTemp) ? SH.t('Windows does not report the processor temperature on this PC. Open LibreHardwareMonitor, HWiNFO (with shared memory on) or Core Temp and StellarHub will read it from there.') : v.cpuTempSrc && v.cpuTempSrc !== 'acpi' ? SH.t('from {app}', { app: v.cpuTempSrc }) : '';
   set('ram', v.ram, fmt1); set('ramt', v.ramTotal, x => Math.round(x)); set('free', nil(v.diskTotal) ? null : v.diskTotal - v.diskUsed);
-  set('down', v.down, fmt1); set('up', v.uptime, uptime); set('bat', v.battery); set('bath', nil(v.batteryHealth) ? null : v.batteryHealth, x => x + ' %');
+  set('down', v.down, fmt1); set('up', v.uptime, uptime); set('bat', v.battery); set('bath', nil(v.batteryHealth) ? null : v.batteryHealth, x => SH.fmtPct(x));
   /* a move under 1 % of the bar is invisible and would keep its spring (and a repaint every frame) running for a second */
   const aim = (b, x) => { if (Math.abs(b.t - x) > .01) b.t = x; };
   aim(bars.vram, (v.vram || 0) / (v.vramTotal || 8)); aim(bars.ram, (v.ram || 0) / (v.ramTotal || 1)); aim(bars.disk, (v.diskUsed || 0) / (v.diskTotal || 1));

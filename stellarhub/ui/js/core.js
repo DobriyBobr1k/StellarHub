@@ -28,19 +28,39 @@ const DEFAULTS = {
   /* analyses (Storage's scan, Super Optimizer's analysis, Privacy's check, Program Updater's searches) run only when the
      user presses their button; true brings back the old behaviour of running them as soon as the module opens */
   autoAnalyze: false,
+  /* 3.0.0. colorMode: light or dark (Match Windows, Light, Dark). It is NOT lightMode, which is "Lighter effects".
+     healthHistory: Health over time records a few numbers a day (Settings > Data). weeklyReport: one summary a week, on
+     the day Scheduled Tasks' picker sets (autopilotNotify.weeklyDay); see loadSettings for the migration. The profiles'
+     own options are the "profiles" object (SHAPE below; the engine checks every field, settings.py profiles_config). */
+  colorMode: 'system', healthHistory: true, weeklyReport: true,
+  /* Liquid glass (3.0.0, an experiment, js/glassfx.js): presses that give, a long press on the dock or a Home tile, Home
+     tiles that stretch when pulled. Settings > Animation. */
+  liquidGlass: true,
 };
-const state = { view: 'home', admin: false, palOpen: false, setOpen: false, version: '0.2.0', settings: { ...DEFAULTS }, lite: false };
+/* fxPaused: the Gaming profile's "Calm StellarHub" (effInt() is 'min': nothing loops); profileLite: the Quiet profile's
+   Lighter effects (telemetry.js); profile: 'normal' | 'gaming' | 'quiet'. The engine is the truth: SH.emit('profile',
+   { active, calm, lite }) (on() below) keeps these three in step, before any other listener runs. */
+const state = { view: 'home', admin: false, palOpen: false, setOpen: false, version: '0.2.0', settings: { ...DEFAULTS }, lite: false,
+  fxPaused: false, profileLite: false, profile: 'normal' };
 const FACT = { max: 1, normal: .72, min: .3 };
 const ORBIT = { max: 1, normal: .55, min: 0 };
 /* state.lite: lighter effects are on (setting lightMode: automatic = on battery or integrated graphics only, always, never; telemetry.js sets it). The intensity the
    user chose stays as it is in the settings; effInt() is the one the animations use: one step lower while lite. */
-const effInt = () => { const i = state.settings.intensity; return state.lite && i === 'max' ? 'normal' : i; };
+const effInt = () => { if (state.fxPaused) return 'min'; const i = state.settings.intensity; return state.lite && i === 'max' ? 'normal' : i; };
 const motion = () => FACT[effInt()] ?? 1;
 
 /* simple events between parts of the UI */
 const bus = {};
 const on = (ev, fn) => { (bus[ev] ||= new Set()).add(fn); return () => bus[ev].delete(fn); };
 const emit = (ev, data) => (bus[ev] || []).forEach(fn => { try { fn(data); } catch (e) { console.error(e); } });
+/* the active profile (Profiles, 3.0.0): registered first, so every other 'profile' listener already reads the new state */
+on('profile', d => {
+  if (!d || typeof d !== 'object') return;
+  state.profile = ['gaming', 'quiet'].includes(d.active) ? d.active : 'normal';
+  if ('calm' in d) state.fxPaused = !!d.calm;
+  if ('lite' in d) state.profileLite = !!d.lite;
+  if (state.profile === 'normal') { state.fxPaused = false; state.profileLite = false; }
+});
 
 /* bridge to Python (window.pywebview.api); outside the app it falls back to localStorage */
 const api = () => (window.pywebview && window.pywebview.api) || null;
@@ -147,9 +167,11 @@ function job(mod, fn, args = [], o = {}) {
    default must have the same type (numbers also inside their range); keys without one (the lists and maps the
    modules keep) must have the shape below. Anything else falls back to the default, or is dropped, key by key. */
 const RANGE = { starCount: [0, 3000], starSpeed: [0, 5], starBright: [0, 3], nebula: [0, 3], animSpeed: [.25, 3], panelAlpha: [0, 3], soundVolume: [0, 1] };
-const ENUM = { intensity: ['max', 'normal', 'min'], lightMode: ['auto', 'always', 'never'], widgetLayout: ['grid', 'list', 'row'] };
+const ENUM = { intensity: ['max', 'normal', 'min'], lightMode: ['auto', 'always', 'never'], widgetLayout: ['grid', 'list', 'row'],
+  colorMode: ['system', 'light', 'dark'] };
 const SHAPE = { activity: 'a', hangarKits: 'a', cleanExclusions: 'a', autopilotRoutines: 'a', autopilotLog: 'a',
-  pending: 'o', updIgnored: 'o', updSchedule: 'o', testerKbMissing: 'o', autopilotNotify: 'o', cpsBest: 'n', autopilotSchema: 'n', adminAsked: 'n' };
+  pending: 'o', updIgnored: 'o', updSchedule: 'o', testerKbMissing: 'o', autopilotNotify: 'o', cpsBest: 'n', autopilotSchema: 'n', adminAsked: 'n',
+  profiles: 'o' };
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 function sanitizeSettings(saved) {
   const out = {};
@@ -177,6 +199,9 @@ async function loadSettings() {
   Object.assign(state.settings, sanitizeSettings(saved));
   /* before the three-way "Lighter effects" choice there was a yes/no (batterySaver): no becomes Never, yes is Automatic */
   if (saved && typeof saved === 'object' && saved.lightMode === undefined && saved.batterySaver === false) state.settings.lightMode = 'never';
+  /* the weekly report (3.0.0) replaces Scheduled Tasks' weekly notification: someone who had turned that one off starts
+     with the report off too (nothing is saved: settings.py weekly_report_on reads it the same way, until a choice is made) */
+  if (isObj(saved) && typeof saved.weeklyReport !== 'boolean' && isObj(saved.autopilotNotify) && saved.autopilotNotify.weekly === false) state.settings.weeklyReport = false;
   /* before 2.0.0 "sounds" was one off-by-default chime for finished tasks, and its false was saved in nearly every
      settings file. The 2.0.0 interface sounds are on by default: settings from before them (no soundVolume yet) start
      with sounds on once; the volume is saved with it so this runs a single time and a later "off" is kept. */
@@ -210,6 +235,105 @@ function setSetting(key, val) {
   });
   emit('setting', { key, val });
 }
+
+/* ---------- color mode (WP1) ----------
+   Light mode (3.0.0). resolveMode() -> 'light' | 'dark': the setting colorMode first; for 'system' (Match Windows)
+   Windows' apps theme as the engine read it (state.appsLight: info() at the start, then SH.emit('systheme', { light })
+   from startup.watch_system_theme), else the page's own prefers-color-scheme (WebView2 follows the same setting live).
+   ?mode=light|dark forces it (sample mode, screenshots); a high-contrast Windows theme (forced-colors) keeps the dark
+   tokens and lets Windows force its colors. applyMode(): html[data-mode], the toned accents (--accent, --accent2), the raw
+   ones (--brand, --brand2: the logo planet, the 3D lights, the sky), localStorage 'sh.mode' / 'sh.cmode' for the head
+   scripts' first paint, 'look' (unless o.quiet: applyLook emits it itself) and set_color_mode for the window frame.
+   --on-accent comes from base.css (white on the deeper accents in light mode). tone(hex, mode): in light mode the
+   color drawn deeper in OKLCH (same hue, as colorful for its lightness, chroma lowered only to stay in sRGB) until it
+   reads on white (>= 4.8:1) and on the darkest light ground, Dusk's #E9EDF4 (>= 4.5:1); a color that already does is
+   left as it is. Dark: unchanged. */
+const MODE_Q = (() => { try { const m = new URLSearchParams(location.search).get('mode'); return m === 'light' || m === 'dark' ? m : ''; } catch { return ''; } })();
+const mq = q => { try { return matchMedia(q); } catch { return null; } };
+const lightMQ = mq('(prefers-color-scheme: light)'), forcedMQ = mq('(forced-colors: active)');
+function resolveMode() {
+  if (MODE_Q) return MODE_Q;
+  if (forcedMQ && forcedMQ.matches) return 'dark';
+  const c = state.settings.colorMode;
+  if (c === 'light' || c === 'dark') return c;
+  if (typeof state.appsLight === 'boolean') return state.appsLight ? 'light' : 'dark';
+  return lightMQ && lightMQ.matches ? 'light' : 'dark';
+}
+const srgbLin = v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+const linSrgb = v => v <= .0031308 ? v * 12.92 : 1.055 * v ** (1 / 2.4) - .055;
+const hexRgb = hex => {
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(hex || '').trim()); if (!m) return null;
+  const h = m[1].length === 3 ? m[1].replace(/./g, '$&$&') : m[1];
+  return [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+};
+const rgbHex = c => '#' + c.map(v => Math.round(Math.min(1, Math.max(0, v)) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
+const lumOf = c => { const [r, g, b] = c.map(srgbLin); return .2126 * r + .7152 * g + .0722 * b; };
+function oklch(c) {
+  const [r, g, b] = c.map(srgbLin);
+  const l = Math.cbrt(.4122214708 * r + .5363325363 * g + .0514459929 * b), m = Math.cbrt(.2119034982 * r + .6806995451 * g + .1073969566 * b), s = Math.cbrt(.0883024619 * r + .2817188376 * g + .6299787005 * b);
+  const L = .2104542553 * l + .7936177850 * m - .0040720468 * s, A = 1.9779984951 * l - 2.4285922050 * m + .4505937099 * s, B = .0259040371 * l + .7827717662 * m - .8086757660 * s;
+  return [L, Math.hypot(A, B), Math.atan2(B, A)];
+}
+function fromOklch(L, C, h) {
+  const A = C * Math.cos(h), B = C * Math.sin(h);
+  const l = (L + .3963377774 * A + .2158037573 * B) ** 3, m = (L - .1055613458 * A - .0638541728 * B) ** 3, s = (L - .0894841775 * A - 1.2914855480 * B) ** 3;
+  return [4.0767416621 * l - 3.3077115913 * m + .2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - .3413193965 * s, -.0041960863 * l - .7034186147 * m + 1.7076147010 * s];
+}
+/* the ground every toned color must read on: darker than every light ground (Star chart's paper, Dawn's sky from top to
+   horizon, Zenith's porcelain; tests/test_contrast_tokens.py checks they stay lighter than it) */
+const LIGHT_GROUND = lumOf(hexRgb('#E9EDF4'));
+const reads = c => { const y = lumOf(c); return 1.05 / (y + .05) >= 4.8 && (LIGHT_GROUND + .05) / (y + .05) >= 4.5; };
+const toneCache = new Map();
+function tone(hex, mode) {
+  if (mode !== 'light') return hex;
+  const c = hexRgb(hex); if (!c) return hex;
+  if (reads(c)) return hex;
+  const key = rgbHex(c); if (toneCache.has(key)) return toneCache.get(key);
+  const [L0, C0, h] = oklch(c); let out = '#000000';
+  for (let L = L0; L > 0; L -= .004) {
+    let C = Math.max(C0, Math.min(.165, C0 * (L0 / L) ** .75)), lin = fromOklch(L, C, h);  /* as colorful for its new lightness, never neon */
+    while (C > 1e-4 && lin.some(v => v < -1e-4 || v > 1 + 1e-4)) { C *= .96; lin = fromOklch(L, C, h); }
+    const rgb = lin.map(v => linSrgb(Math.min(1, Math.max(0, v)))), hx = rgbHex(rgb);
+    if (reads(hexRgb(hx))) { out = hx; break; }
+  }
+  if (toneCache.size > 64) toneCache.clear();
+  toneCache.set(key, out); return out;
+}
+/* Themes (3.0.0): each one has a dark and a light version with a name of its own, one choice for both modes (the
+   setting `theme` keeps its three values). Dark: Deep space, Dusk, Eclipse. Light: Star chart, Dawn, Zenith.
+   themeName(id, mode) is the name to show, for the mode given or the one in use. */
+const THEMES = ['deep', 'dusk', 'eclipse'];
+const themeNames = () => ({ deep: [SH.t('Deep space'), SH.t('Star chart')], dusk: [SH.t('Dusk'), SH.t('Dawn')], eclipse: [SH.t('Eclipse'), SH.t('Zenith')] });
+function themeName(id, mode) {
+  const n = themeNames()[THEMES.includes(id) ? id : 'deep'];
+  return n[(mode || resolveMode()) === 'light' ? 1 : 0];
+}
+let toldLight = null;
+function applyMode(o = {}) {
+  const mode = resolveMode(), st = state.settings, was = ROOT.dataset.mode;
+  const a = st.accent || DEFAULTS.accent, b = st.accent2 || DEFAULTS.accent2;
+  const set = () => {
+    ROOT.dataset.mode = mode;
+    ROOT.style.setProperty('--brand', a); ROOT.style.setProperty('--brand2', b);
+    ROOT.style.setProperty('--accent', tone(a, mode)); ROOT.style.setProperty('--accent2', tone(b, mode));
+  };
+  /* a real switch (not the first paint) cross-fades the whole window in 250 ms x --f; at intensity min it is instant */
+  const fade = was && was !== mode && o.fade !== false && SH.booted && effInt() !== 'min' && typeof document.startViewTransition === 'function' && !document.hidden;
+  if (fade) { try { document.startViewTransition(() => { set(); emit('look'); }); } catch { set(); } } else set();
+  try { localStorage.setItem('sh.mode', mode); localStorage.setItem('sh.cmode', st.colorMode || 'system'); localStorage.setItem('sh.theme', THEMES.includes(st.theme) ? st.theme : 'deep'); } catch {}
+  if (!o.quiet && !fade) emit('look');
+  const light = mode === 'light';
+  if (light !== toldLight && !o.noEngine) { toldLight = light; call('set_color_mode', light); }
+  return mode;
+}
+/* Windows switching between light and dark (Match Windows): the engine's event, and the page's own media query, which
+   says the same thing (whichever comes first; applyMode is idempotent). Nothing else: no toast, no sound. */
+const followSystem = () => { if ((state.settings.colorMode || 'system') === 'system' && !MODE_Q) applyMode(); };
+on('systheme', d => { if (d && typeof d.light === 'boolean') { state.appsLight = d.light; followSystem(); } });
+if (lightMQ && lightMQ.addEventListener) lightMQ.addEventListener('change', () => { if (typeof state.appsLight === 'boolean') state.appsLight = lightMQ.matches; followSystem(); });
+if (forcedMQ && forcedMQ.addEventListener) forcedMQ.addEventListener('change', followSystem);
+call('info').then(i => { if (i && typeof i.appsLight === 'boolean' && i.appsLight !== state.appsLight) { state.appsLight = i.appsLight; followSystem(); } });
+/* ---------- end of color mode (WP1) ---------- */
 
 /* ---------- springs ---------- */
 class Spring {
@@ -279,14 +403,19 @@ const tickers = new Set(); let last = performance.now();
    fans, the floating 3D model, the live bars), and ~20 a second is plenty for it (every frame there is a composite of the whole
    window: ~1 % of a core each second it runs at 1 fps more). Modules keep their rate: a benchmark or a
    test runs without input. */
-const calm = () => state.view === 'home' && !state.palOpen && !state.setOpen && !SH.homeAnimating && !!SH.isIdle && SH.isIdle();
+/* Live Monitor left alone: its charts glide ~17 px a second, which at ~30 ticks a second is still under a pixel a step,
+   so it looks the same at less than half the work (the charts redraw every canvas each tick). */
+const calmGap = () => {
+  if (state.palOpen || state.setOpen || !SH.isIdle || !SH.isIdle()) return 0;
+  return state.view === 'home' ? (SH.homeAnimating ? 0 : 48) : state.view === 'monitor' ? 33 : 0;
+};
 /* At that pace (and ~30 a second in lighter effects) the loop sleeps on a timer between two ticks instead of asking for every frame (on a 134 Hz screen an empty
    frame every 7 ms still woke the page and the compositor for nothing). At full rate it asks for every frame as before: a
    timer that short may wait 15 ms on Windows. */
 let slept = false;
 const later = (ms, gap) => { if (gap > 12 && ms > 8) { slept = true; setTimeout(() => requestAnimationFrame(loop), ms - 2); } else requestAnimationFrame(loop); };
 function loop(t) {
-  const gap = calm() ? 48 : state.lite ? 28 : 12;
+  const cg = calmGap(), gap = cg ? Math.max(cg, state.lite ? 28 : 0) : state.lite ? 28 : 12;
   /* the frame right after a timer sleep ticks (the timer already waited: asking for one more frame made two frames a tick) */
   const need = slept ? gap - 8 : gap; slept = false;
   if (t - last < need) { later(gap - (t - last), gap); return; }
@@ -301,6 +430,14 @@ requestAnimationFrame(loop);
 const LOCALE = (window.SH && SH.i18n && SH.i18n.locale) || 'en-US';
 const fmt1 = v => (+v).toLocaleString(LOCALE, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const fmtInt = v => Math.round(+v).toLocaleString(LOCALE);
+/* a percentage built in code spaced like the translated text around it ("80 %" in Spanish, French and Russian, with a
+   no-break space; "80%" in English, Chinese, Japanese...). v is in percent; dec: decimals, or 'auto' (one below 10) */
+const PCT_SP = { es: '\u00a0', fr: '\u202f', ru: '\u00a0' }[(window.SH && SH.i18n && SH.i18n.lang) || 'en'] || '';
+function fmtPct(v, dec = 0) {
+  v = +v; if (!isFinite(v)) return '—';
+  const d = dec === 'auto' ? (v < 10 ? 1 : 0) : dec;
+  return (d ? v.toLocaleString(LOCALE, { minimumFractionDigits: d, maximumFractionDigits: d }) : fmtInt(v)) + PCT_SP + '%';
+}
 function fmtBytes(b) { const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; } return (i ? fmt1(b) : Math.round(b)) + ' ' + u[i]; }
 function countUp(el, to, d = 900, dec = 0) {
   if (state.settings.countUp === false) { el.textContent = dec ? fmt1(to) : fmtInt(to); el.dataset.v = to; return; }
@@ -578,11 +715,15 @@ const actions = { add(list) { registry.actions.push(...list); }, all: () => regi
    SH.logActivity('Brave updated', { sub: 'to version 1.85', ic: 'updater', go: 'updater', tab: 'apps' })
    SH.setPending('drivers', 4)   // keys: drivers, apps, junk (in GB) */
 function logActivity(text, o = {}) {
-  const list = (state.settings.activity || []).slice(0, 39);
+  const list = (state.settings.activity || []).slice(0, 59);
   const src = x => { const r = x && _recent.get(x); return r ? (r[1] ? [r[0], r[1]] : [r[0]]) : undefined; };
   /* t / sub: the text as it was written (kept for old readers); k / sk: English key + vars, translated when shown */
   const e = { t: text, sub: o.sub || '', ic: o.ic || 'check', go: o.go || '', tab: o.tab || '', at: Date.now() };
   const k = src(text), sk = src(o.sub); if (k) e.k = k; if (sk) e.sk = sk;
+  /* weekly x (WP4) */
+  /* o.x: what the line counts for the weekly report ({k:'freed', b} bytes, {k:'upd'|'drv'|'rm'|'fixed', n}); old readers
+     ignore it. 60 entries: about a week of a busy PC */
+  if (o.x && typeof o.x === 'object') e.x = { ...o.x };
   list.unshift(e);
   state.settings.activity = undefined; setSetting('activity', list);
 }
@@ -713,7 +854,7 @@ function actTell(a, ok, r, error, go) {
   if (pageHidden()) { call('notify_activity', text, a.mod, go.tab || ''); return; }
   /* exactly one sound for the moment: the job's own scan_complete, if it just played, else this toast's */
   const quiet = performance.now() - sound.last < 700;
-  SH.toast(text, { kind: ok ? (r.kind || 'success') : 'error', silent: quiet, ms: 9000, group: 'act:' + a.mod, action: { label: t('View'), run: () => actOpen(a.mod, go) } });
+  SH.toast(text, { kind: ok ? (r.kind || 'success') : 'error', silent: quiet, ms: 9000, group: 'act:' + a.mod, action: { label: SH.tc('shell', 'View'), run: () => actOpen(a.mod, go) } });
 }
 /* StellarHub's taskbar button follows every shown activity at once: indeterminate while any of them cannot be
    measured, red for a moment when one fails, nothing when all are done. Sent only when it changes. */
@@ -753,7 +894,7 @@ const activity = {
   clear(mod) { if (actDone.delete(actMod(mod))) actFlush(true); },
   here: actHere, open: actOpen, info: actInfo,
   /* "62 %", or '' while it cannot be measured */
-  pct: a => a && a.pct != null ? fmtInt(a.pct * 100) + ' %' : '',
+  pct: a => a && a.pct != null ? fmtPct(a.pct * 100) : '',
 };
 
 /* ---------- automatic fade on scrollable areas ---------- */
@@ -1033,7 +1174,7 @@ function loopDuck() {
 function sndLoop(on) {
   if (!on) { loopStop(); return false; }
   const st = state.settings;
-  if (st.sounds === false || st.soundTasks === false || !(+st.soundVolume > 0) || pageHidden()) { loopStop(); return false; }
+  if (st.sounds === false || st.soundTasks === false || !(+st.soundVolume > 0) || pageHidden() || state.fxPaused) { loopStop(); return false; }
   snd.loopAsk = performance.now();
   if (loopOn()) return true;
   const ctx = sndCtx(); if (!ctx) return false;
@@ -1044,6 +1185,7 @@ function sndLoop(on) {
 }
 /* hidden (the tray, minimized), or its group turned off: it stops at once */
 on('window', d => { if (!(d && d.shown)) loopStop(); });
+on('profile', () => { if (state.fxPaused) loopStop(); });   /* Calm StellarHub (a profile): nothing loops, the sonar either */
 document.addEventListener('visibilitychange', () => { if (document.hidden) loopStop(); });
 on('setting', ({ key, val }) => { if ((key === 'sounds' || key === 'soundTasks') && val === false) loopStop(); if (key === 'soundVolume' && !(+val > 0)) loopStop(); });
 /* count_tick for a counter that changed on screen (the gap is checked first: the on-screen test is the costly part) */
@@ -1095,8 +1237,10 @@ Object.defineProperty(sound, 'ducked', { get: () => !!(snd.loop && snd.loop.duck
 const compIcon = c => !c ? 'cpu' : c.id === 'sys' ? 'windows'
   : c.id === 'wifi' && /ethernet|gbe\b|gigabit|\blan\b|2\.5 ?g|10 ?g/i.test(`${c.title || ''} ${(c.rows || []).flat().join(' ')}`) && !/wi-?fi|wireless|802\.11/i.test(c.title || '') ? 'ethernet' : c.id;
 window.SH = Object.assign(window.SH || {}, {
-  $, $$, ROOT, state, DEFAULTS, FACT, ORBIT, motion, effInt, on, emit, call, apiReady, loadSettings, setSetting, compIcon,
-  engine, job, activity, logActivity, activityText, fmtUptime, setPending, Spring, springEase, EASE, anim, assemble, tickers, fmt1, fmtInt, fmtBytes, countUp, rollNumber, fitText, esc,
+  $, $$, ROOT, state, DEFAULTS, FACT, ORBIT, motion, effInt, on, emit, call, apiReady, loadSettings, sanitizeSettings, setSetting, compIcon,
+  resolveMode, applyMode, tone,
+  THEMES, themeName,
+  engine, job, activity, logActivity, activityText, fmtUptime, setPending, Spring, springEase, EASE, anim, assemble, tickers, fmt1, fmtInt, fmtPct, PCT_SP, fmtBytes, countUp, rollNumber, fitText, esc,
   ic, icons, emptyState, emptyArt, ago, lastRun, onScreen, autoAnalyze, chartKit, PC, MODS, modById, registry, module, homeVariant, actions,
   go: () => {}, toast: () => {}, openComponent: () => {}, sfScan, sound,
   /* the window coming in after the start screen, and going away when StellarHub closes, updates or reopens as

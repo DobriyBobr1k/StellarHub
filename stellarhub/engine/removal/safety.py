@@ -42,6 +42,10 @@ def protected_exact():
         k.get("Startup"), k.get("CommonStartup"), k.get("Temp"), k.get("UserProgramFiles"),
         _j(prof, "AppData"), _j(local, "Programs"), _j(local, "Temp"), _j(prof, ".."),
         _j(local, "Microsoft", "WinGet", "Packages"),
+        # the profile's own folders where Windows first made them: OneDrive backup (or a move to another drive)
+        # points Documents and the rest elsewhere, and the old folder often still holds files
+        *(_j(prof, n) for n in ("Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", "Saved Games",
+                                "Contacts", "Favorites", "Links", "Searches", "OneDrive")),
         # shared audio plugin folders
         _j(cf, "VST3"), _j(cf, "VST2"), _j(cf, "VST"), _j(cf, "CLAP"), _j(cf, "Avid"),
         _j(cf, "Avid", "Audio"), _j(cf, "Avid", "Audio", "Plug-Ins"), _j(pf, "VSTPlugins"),
@@ -151,9 +155,15 @@ def forbidden_exceptions():
 
 
 def personal_roots():
+    """Folders whose files are the user's (a leftover inside one is never preselected): the known folders and, when
+    OneDrive backup or a move to another drive points them elsewhere, the profile's own ones too (the old folder often
+    still holds files). The Desktop is judged in Context._check_norm (only its folders are personal)."""
     k = paths.known_folders()
-    return _norm_set(k.get(n) for n in ("Documents", "Pictures", "Music", "Videos", "Downloads",
-                                        "OneDrive", "SavedGames"))
+    prof = k.get("Profile")
+    return _norm_set([*(k.get(n) for n in ("Documents", "Pictures", "Music", "Videos", "Downloads", "OneDrive",
+                                            "SavedGames")),
+                      *(_j(prof, n) for n in ("Documents", "Pictures", "Music", "Videos", "Downloads", "OneDrive",
+                                              "Saved Games"))])
 
 
 def read_shared_dlls():
@@ -176,6 +186,8 @@ class Context:
         self.forbidden = forbidden_trees() | paths.self_paths()
         self.exceptions = forbidden_exceptions()
         self.personal = personal_roots()
+        # the Desktop's folders are the user's: where it is now and, when OneDrive backup moved it, the profile's own
+        self.desktops = _norm_set([kf("Desktop"), _j(kf("Profile"), "Desktop")])
         self.shared_dlls = read_shared_dlls() if shared_dlls is None else shared_dlls
         self.target = target
         tloc = norm_path(target.get("location")) if target else ""
@@ -229,8 +241,7 @@ class Context:
             if count > 1 and within_norm(dll, n):
                 return tr("Contains files shared with other programs (SharedDLLs)"), False
         personal = any(within_norm(n, r) for r in self.personal)
-        desk = norm_path(kf("Desktop"))
-        if desk and within_norm(n, desk) and os.path.isdir(path):
+        if not personal and any(within_norm(n, d) for d in self.desktops) and os.path.isdir(path):
             personal = True
         return None, personal
 

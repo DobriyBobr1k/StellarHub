@@ -11,6 +11,24 @@ from ..i18n import tr
 
 
 class MainWindowApi:
+    # ---------- color mode (WP1) ----------
+    def set_color_mode(self, light):
+        """Light mode (3.0.0): SH.applyMode() tells the engine the mode it resolved, so every window's frame follows:
+        Windows' dark-mode attribute, the edge (chrome.py for the main window) and the color behind the page. Also called
+        by startup.watch_system_theme after Windows switches (pywebview's own handler flips the attribute back)."""
+        light = bool(light)
+        self._light = light
+        winmgr._light[0] = light
+        for w in (self._window, self._widget, self._panel):
+            if w is not None:
+                winmgr.apply_color_mode(w, light, edge=w is not self._window)
+        if self._chrome is not None:
+            try:
+                self._chrome.set_light(light)
+            except Exception as e:
+                print("color mode:", e)
+        return True
+
     # ---------- custom window frame ----------
     def win_drag(self):
         self._chrome and self._chrome.drag()
@@ -60,8 +78,13 @@ class MainWindowApi:
     def relaunch_admin(self, ticket=None):
         """Opens an elevated copy and closes this one. If the user says no in UAC, nothing changes. ticket: where the
         user was and what they asked for (stellarhub/resume.py); the elevated copy gets its hash on its command line.
-        Answers True (Windows said yes: this copy quits), False (Windows said no) or "busy" (a task the user started
-        still runs here: quitting now would cut it off, so nothing is asked)."""
+        Answers True (Windows said yes: this copy quits), False (Windows said no), "busy" (a task the user started
+        still runs here: quitting now would cut it off, so nothing is asked) or "isolated" (an isolated test copy,
+        STELLARHUB_ISOLATED=1: it never asks Windows and never reopens, so a test can't raise a real UAC prompt or
+        start a second, elevated StellarHub next to the user's)."""
+        if config.ISOLATED:
+            print("[start] relaunch as administrator: not in an isolated test copy", flush=True)
+            return "isolated"
         if config.is_admin():
             return True
         try:
@@ -128,9 +151,32 @@ class MainWindowApi:
         self.quit()
         return "quit"
 
+    _ask_lock = threading.Lock()   # one "still running, quit anyway?" box at a time
+    _quit_lock = threading.Lock()
+    _quit_started = False
+    _quit_ok = False
+    _declined_at = -1e9
+
     def _confirm_quit(self):
         """The user asked to quit while engine jobs run (a driver or winget install, a backup, a restore point):
-        say so and let them back out. True = go ahead (the jobs are cancelled and given a moment to stop)."""
+        say so and let them back out. True = go ahead (the jobs are cancelled and given a moment to stop).
+        Only one box at a time: more close requests while it is up (the X again, the taskbar, the tray) wait for its
+        answer instead of queueing a box each, which made "Yes" seem not to work (the next box came up)."""
+        with self._ask_lock:
+            if self._quitting or self._quit_started or self._quit_ok:
+                return True  # an earlier box already said yes
+            if time.monotonic() - self._declined_at < 1.0:
+                return False  # it said no a moment ago: requests made while it was up get the same answer
+            if not self._confirm_quit_ask():
+                self._declined_at = time.monotonic()
+                return False
+            # remembered here, under the lock: the request that waited behind this box can get the lock before the
+            # one that asked has started quitting, and a job still stopping (a winget install takes longer than the
+            # 1.5 s given) put the same box up a second time
+            self._quit_ok = True
+            return True
+
+    def _confirm_quit_ask(self):
         try:
             from ..engine import jobs
             busy = jobs.running()
@@ -160,7 +206,16 @@ class MainWindowApi:
         """force: the update, the installer or the administrator relaunch asked for it: never ask."""
         if not force and not self._quitting and not self._confirm_quit():
             return False
+        with self._quit_lock:  # several requests (X, taskbar, tray) end the app once
+            if self._quit_started:
+                return True
+            self._quit_started = True
         self._quitting = True
+        try:  # a profile that is on (Gaming, Quiet) puts everything back first (3.0.0)
+            from ..engine import profiles
+            profiles.restore()
+        except Exception as e:
+            print("[quit] profile:", e)
         if self._sampler:
             self._sampler.stop()
         try:

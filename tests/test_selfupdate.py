@@ -25,6 +25,14 @@ def setUpModule():  # the updater sets the start screen's language: the rest of 
 def tearDownModule():
     from stellarhub import i18n
     i18n._lang, i18n._dict = setUpModule.saved
+    # the updater keeps its lock file open for the life of its process (_LOCK); the tests' process goes on, and an open
+    # updater.lock kept the run's temp folder from being removed at the end (one stellarhub_tests_* left per run)
+    lock, su._LOCK = su._LOCK, None
+    if lock not in (None, True):
+        try:
+            lock.close()
+        except OSError:
+            pass
 
 
 SEED = bytes(range(32))  # a throwaway key for these tests; the real one never leaves the owner's PC
@@ -192,6 +200,17 @@ class CheckAndDownload(ServedUpdates):
         self.assertEqual(r["mode"], "page")
         self.assertTrue(r["unsigned"])
         self.assertEqual(r["latest"], "9.9.9")
+
+    def test_check_asks_github_once(self):
+        """A release without a file for this kind of copy (a portable copy, no .zip) is offered as its page: check()
+        asked GitHub a second time for it, one more of the 60 requests an hour it allows unauthenticated."""
+        self.serve()
+        real = su._latest
+        with mock.patch.object(su, "_latest", side_effect=real) as latest, mock.patch.object(su, "_portable", lambda: True):
+            r = su.check()
+        self.assertEqual(latest.call_count, 1)
+        self.assertTrue(r["ok"] and r["newer"])
+        self.assertEqual((r["mode"], r["latest"]), ("page", "9.9.9"))
 
     def test_check_offline_is_not_an_exception(self):
         with mock.patch.dict(os.environ, {"STELLARHUB_UPDATE_URL": "http://127.0.0.1:9/none.json"}):

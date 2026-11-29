@@ -28,6 +28,7 @@ Live hardware stats, drivers, apps, disk space, cleanup and hardware tests, in o
 ## 📑 Contents
 
 - [What it is](#-what-it-is)
+- [What's new in 3.0](#-whats-new-in-30)
 - [Screenshots](#-screenshots)
 - [Modules](#-modules)
 - [Also included](#-also-included)
@@ -51,6 +52,24 @@ peripheral tester.
 Everything works with **real data from your PC**, everything that changes the system is **reversible** whenever
 possible, and the interface is designed to be a pleasure to use: smooth animations, a configurable starfield and
 no cluttered screens.
+
+## 🌗 What's new in 3.0
+
+StellarHub 3.0.0 **"Orion"** adds four things, each inside a place that was already there (no new module, no new
+dock icon):
+
+- **Light mode**: StellarHub follows Windows' light or dark setting by itself, or you pick one in
+  *Settings > Appearance*. Every screen, chart and the 3D view has a calm daylight look, and each theme has a light
+  version of its own: *Star chart* (white cards floating on astronomer's graph paper), *Dawn* (a soft sunrise sky) and
+  *Zenith* (cool porcelain, crisp, the most contrast).
+- **Health over time**: tap *System health* on Home to see how your disks, free space, temperatures, startup and
+  battery are doing over the weeks, in plain words. It only speaks up when something is really getting worse, and it
+  stays on your PC.
+- **Gaming profile**: one click in the top bar or the tray for best performance, the apps you chose closed,
+  notifications quiet and StellarHub calm; one more click puts everything back exactly as it was. There's a Quiet
+  profile for battery too.
+- **Weekly report**: once a week, a short summary of what was cleaned, updated and fixed, how your PC's health is
+  trending, and one useful tip. You can turn it off in *Settings > General*.
 
 ## 🖼️ Screenshots
 
@@ -107,7 +126,9 @@ installer created); and a hunter mode (point at a window to find out which progr
 
 ### ↻ Program Updater
 App updates through **winget**, Windows Update, Microsoft Store, system components (.NET, Visual C++, WebView2…)
-and developer tools (pip, npm), with release notes and a queue that shows real progress.
+and developer tools (pip, npm), with release notes and a queue that shows real progress. When an update fails it
+says why in plain words (it reads the installer's log for the step that failed and the program that held its files),
+with Details, "Close X and retry" and "Open the installer"; App Hangar does the same for installs.
 
 ### ⇪ App Hangar
 Pick apps from a curated catalog of 150+ trusted programs (or search all of winget) and install them in one go,
@@ -120,7 +141,7 @@ largest files, **duplicates**, and comparisons with earlier scans to see what gr
 
 ### ↯ Super Optimizer
 Cleanup of temp files and caches, **startup** apps, services, Windows **repairs** (SFC, DISM, chkdsk,
-network, Windows Update…) with live output, and performance settings (power plan, visual effects, game mode,
+network, Windows Update…) with live output, performance settings (power plan, visual effects, game mode,
 hardware-accelerated GPU scheduling), and **Debloat**: remove preinstalled apps and turn off ads, suggestions,
 Widgets, Copilot and Bing in Start search. Everything backed up first and undoable.
 A **registry cleaner** exists too, but it is off by default (Microsoft doesn't usually recommend them, and Windows doesn't
@@ -160,7 +181,7 @@ under which conditions and what to do.
 - **Command palette** (`Ctrl K`) to jump to any tool or action by typing.
 - **Optional administrator mode**, and a permanent one if you want it (installed for all users, it opens without the
   Windows prompt; a per-user install or the portable version asks Windows each time).
-- **Settings for almost everything**: theme, colors, interface size, density, corners, starfield, animation
+- **Settings for almost everything**: light or dark mode, theme, colors, interface size, density, corners, starfield, animation
   intensity and speed, shortcuts to Windows tools and more.
 - **Quiet interface sounds**: short, soft sounds for clicks, tabs, dialogs, notifications, scans and updates, never
   more than one per action. Volume and four groups (interface, notifications, tasks, system) in *Settings > Sound*.
@@ -171,7 +192,7 @@ under which conditions and what to do.
 - **Lighter effects on battery**: unplugged, StellarHub switches to simpler effects, a calmer starfield and slower
   live data, so it stays smooth and saves power (*Settings > Animation*, on by default). Hidden in the tray it uses
   no GPU at all.
-- **Seven languages**: English, Español, Português (Brasil), Italiano, Français, 简体中文 and 日本語. It follows the Windows
+- **Eight languages**: English, Español, Português (Brasil), Italiano, Français, 简体中文, 日本語 and Русский. It follows the Windows
   language by default and can be changed in *Settings > General*.
 
 ## 🚀 Getting started
@@ -198,8 +219,8 @@ every later update is silent; uninstalling removes it.
 | Small fixes | 1.2.**3** | Never interrupts you: it waits in *Settings > Updates* |
 
 Every big version also gets a **name**: a figure of Greek or Roman mythology that is also a star, moon or
-constellation, short and easy to say. **2.x is _Atlas_**; feature and fix versions keep the name of their big
-version. It shows in a corner of every view (`v2.1.0 · ATLAS`) and on the start screen, engraved on the planet.
+constellation, short and easy to say. **3.x is _Orion_** (2.x was _Atlas_); feature and fix versions keep the name of
+their big version. It shows in a corner of every view (`v3.0.0 · ORION`) and on the start screen, engraved on the planet.
 
 #### Why an antivirus may flag it
 
@@ -435,6 +456,7 @@ designs/                   the early design explorations
 - [x] Long work followed from anywhere: dock rings, Home, taskbar progress and completion notices (2.0.0)
 - [x] Handheld gaming PCs and small screens: compact scrolling layout, full controller navigation, handheld 3D view (2.1.0)
 - [x] 3D views for tablets, all-in-ones and mini PCs (2.1.0)
+- [x] Light mode, Health over time, Gaming and Quiet profiles, Weekly report (3.0.0)
 - [ ] Code-signed releases (SignPath Foundation)
 
 ## 🤝 Contributing

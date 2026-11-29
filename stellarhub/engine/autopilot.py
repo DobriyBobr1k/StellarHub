@@ -55,11 +55,19 @@ CATCH_UP = 12 * 3600  # missed scheduled runs younger than this still run
 
 _lock = threading.RLock()
 _thread = None
+_worker_thread = None
+# The stop flag of the threads running now. start() after stop() gives the new threads a fresh one and leaves the old
+# ones their own (set) flag: they end when they can (the worker after the routine it is running), never take another
+# routine, and the new ones never see a flag that stop() set for the old ones.
 _stop = threading.Event()
 _running = set()          # routine ids running right now
 _queue = []               # (rid, routine, manual, reason)
 _notify = None            # set by attach(): function(title, text)
 _mute_timer = None
+# other parts of StellarHub that check something every TICK seconds on this thread (3.0.0: Health over time, Profiles,
+# the Weekly report; app.py registers them). They run while the app is open, also hidden in the tray, never in an
+# isolated test copy (the scheduler does not start there). Each must be quick: it holds this module's lock.
+_TICK_HOOKS = []
 
 
 # =============================================================== small helpers
@@ -134,6 +142,22 @@ def attach(notify=None):
     start()
 
 
+def on_tick(fn):
+    """Runs fn() at every check (every TICK s), right after a leftover notification mute is undone; an error in it is
+    logged and never stops the check. Registering the same function twice adds it once."""
+    if callable(fn) and fn not in _TICK_HOOKS:
+        _TICK_HOOKS.append(fn)
+    return fn
+
+
+def _run_tick_hooks():
+    for fn in list(_TICK_HOOKS):
+        try:
+            fn()
+        except Exception as e:  # noqa: BLE001  one feature's check must never stop the routines
+            print(f"[autopilot tick {getattr(fn, '__module__', '')}.{getattr(fn, '__name__', '')}]", e)
+
+
 def _say_notify(title, text):
     if _notify:
         try:
@@ -166,7 +190,7 @@ def _render(m, translate=True):
         return tc("autopilot", str(m)) if translate else str(m)
     if "n1" in m:
         s = f"{float(m['n1']):.1f}"
-        return s.replace(".", ",") if translate and language() in ("es", "pt", "it", "fr") else s
+        return s.replace(".", ",") if translate and language() in ("es", "pt", "it", "fr", "ru") else s
     if "wd" in m:
         d = _DAYS[int(m["wd"]) % 7]
         return tc("autopilot", d) if translate else d
@@ -377,20 +401,36 @@ def gpu_temp(wake=False):
         return None
 
 
+_tz = {"tried": False, "pdh": None}
+
+
 def cpu_temp():
-    if not _admin():
-        return None
+    """The processor's temperature from where Live Monitor reads it: the ACPI thermal zones through their performance
+    counter (no administrator rights needed; a fixed 27.8 °C is many laptops' placeholder, not a reading), else a
+    hardware monitor the user runs (HWiNFO, Core Temp, LibreHardwareMonitor) or AMD's driver. It was WMI's
+    MSAcpi_ThermalZoneTemperature, so the trigger never fired in normal mode, ignored every hardware monitor, and
+    took the 27.8 °C placeholder for a temperature."""
+    if not _tz["tried"]:
+        _tz["tried"] = True
+        try:
+            from .telemetry import _Pdh
+            q = _Pdh({"tz": r"\Thermal Zone Information(*)\High Precision Temperature"})
+            _tz["pdh"] = q if q.ok else None
+        except Exception:
+            _tz["pdh"] = None
+    q = _tz["pdh"]
+    if q is not None:
+        try:
+            q.collect()
+            temps = [c for c in (v / 10 - 273.15 for _n, v in q.array("tz")) if 35 < c < 110]
+            if temps:
+                return float(round(max(temps)))
+        except Exception:
+            pass
     try:
-        import clr  # noqa: F401
-        clr.AddReference("System.Management")
-        from System.Management import ManagementObjectSearcher
-        en = ManagementObjectSearcher(r"root\WMI", "SELECT CurrentTemperature FROM MSAcpi_ThermalZoneTemperature").Get().GetEnumerator()
-        temps = []
-        while en.MoveNext():   # never list()/len(): a denied WMI query would crash the process through pythonnet
-            c = int(en.Current["CurrentTemperature"]) / 10 - 273.15
-            if 25 < c < 110:
-                temps.append(c)
-        return max(temps) if temps else None
+        from . import sensors
+        t = sensors.cpu_temp()[0]
+        return float(t) if t is not None else None
     except Exception:
         return None
 
@@ -1054,17 +1094,41 @@ def _act(job, a, r):
         return "ok", _m("{n} old downloads sent to the Recycle Bin", n=n), size / 1024 ** 3, 0
     if k == "quar":
         age = float(p.get("age") or 14) * 86400
-        n = 0
+        n = kept = failed = 0
+        err = ""
         for s in _call("remover", "quarantine_list") or []:
+            job.check()
             when = s.get("created")
             try:
                 ts = float(when) if isinstance(when, (int, float)) else datetime.fromisoformat(str(when)).timestamp()
             except (TypeError, ValueError):
                 continue
             if time.time() - ts >= age:
-                _call("remover", "quarantine_delete", s["id"])
-                n += 1
-        return "ok", _m("{n} quarantine entry removed", n=n) if n == 1 else _m("{n} quarantine entries removed", n=n), 0, 0
+                # False: a session still waiting for the restart that moves its files in is kept (not counted)
+                try:
+                    gone = _call("remover", "quarantine_delete", s["id"])
+                except OSError as ex:
+                    # one session Windows won't let go of right now (a file in use) leaves the others to be removed and
+                    # counted; it used to end the whole step as failed, with the sessions after it never tried
+                    failed += 1
+                    err = err or str(ex)
+                    continue
+                if gone is False:
+                    kept += 1
+                else:
+                    n += 1
+        waiting = _m("Restart the PC first: some files are still waiting to be moved to the quarantine")
+        if failed and not n:
+            return "bad", _m("failed: {error}", error=err), 0, 0
+        if kept and not n:
+            return "ok", waiting, 0, 0
+        if kept:
+            job.log(_en(waiting))
+        done = _m("{n} quarantine entry removed", n=n) if n == 1 else _m("{n} quarantine entries removed", n=n)
+        if failed:
+            job.log(_en(_m("failed: {error}", error=err)))
+            return "skip", done, 0, 0
+        return "ok", done, 0, 0
     if k == "dupes":
         st = _storage()          # a private scan: the one the Storage Checker shows is left alone
         sc = st.scan_private(_Sub(job, "Disk scan"), os.environ.get("SystemDrive", "C:") + "\\")
@@ -1160,7 +1224,10 @@ def _act(job, a, r):
         full = p.get("kind") == "full"
         if full:
             job.log(_en(_m("A full network reset is never run by a routine. Run it from Super Optimizer.")))
-        code = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=NO_WINDOW).returncode
+        try:  # a routine must not wait forever on a stuck DNS Client service
+            code = subprocess.run(["ipconfig", "/flushdns"], capture_output=True, timeout=30, creationflags=NO_WINDOW).returncode
+        except (OSError, subprocess.SubprocessError):
+            code = 1
         if full:
             return "skip", (_m("The DNS cache was flushed, but a full network reset is never run by a routine. Run it from Super Optimizer.")
                             if code == 0 else _m("A full network reset is never run by a routine. Run it from Super Optimizer.")), 0, 0
@@ -1301,9 +1368,53 @@ def _toast_set(v):
             winreg.SetValueEx(k, "ToastEnabled", 0, winreg.REG_DWORD, int(v))
 
 
+def _owners(m):
+    o = m.get("owners") if isinstance(m, dict) else None
+    return [x for x in o if isinstance(x, str)] if isinstance(o, list) else []
+
+
+def notify_hold(owner):
+    """Another part of StellarHub (3.0.0: a profile, owner "profile") keeps Windows notifications off until it lets go
+    (notify_release). It shares mute.json with the "Mute notifications" action: the value from before the first of
+    them is the one that comes back, once the last one is done. Raises OSError if ToastEnabled can't be written."""
+    with _lock:
+        m = _load(_mute_file(), None)
+        if isinstance(m, dict) and "prev" in m:
+            m["owners"] = sorted(set(_owners(m)) | {str(owner)})
+        else:
+            m = {"prev": _toast_get(), "until": 0, "owners": [str(owner)]}
+        _save(_mute_file(), m)
+        _toast_set(0)
+    return True
+
+
+def notify_release(owner):
+    """The hold of `owner` ends. When nothing else holds the notifications (no other owner, no timed mute still
+    running) they go back to the value from before, unless the user turned them on meanwhile (theirs wins). True when
+    this put them back."""
+    f = _mute_file()
+    with _lock:
+        m = _load(f, None)
+        if not isinstance(m, dict) or str(owner) not in _owners(m):
+            return False
+        m["owners"] = [x for x in _owners(m) if x != str(owner)]
+        if m["owners"] or time.time() < float(m.get("until") or 0) - 1:
+            _save(f, m)            # someone else still holds them: they stay off
+            return False
+        prev = m.get("prev")
+        if _toast_get() == 0:      # still what was set: put it back
+            _toast_set(prev if prev in (0, 1) else None)
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+    return True
+
+
 def restore_mute(force=False):
     """Puts ToastEnabled back as it was before the mute, once its time is up (or now, with force). Runs when the timer
-    fires, when the app starts and on every check. True if something was restored."""
+    fires, when the app starts and on every check. True if something was restored. While another part of StellarHub
+    holds the notifications (notify_hold: a profile), they stay off when the time is up; its release puts them back."""
     f = _mute_file()
     if not os.path.exists(f):
         return False
@@ -1316,6 +1427,11 @@ def restore_mute(force=False):
                 pass
             return False
         if not force and time.time() < float(m.get("until") or 0) - 1:
+            return False
+        if _owners(m):
+            if m.get("until"):
+                m["until"] = 0     # the timed mute is over; the hold goes on
+                _save(f, m)
             return False
         prev = m.get("prev")
         try:
@@ -1338,7 +1454,10 @@ def _mute(minutes):
         old = _load(_mute_file(), None)
         prev = old["prev"] if isinstance(old, dict) and "prev" in old else _toast_get()   # a mute already running: keep its value
         try:
-            _save(_mute_file(), {"prev": prev, "until": time.time() + minutes * 60})
+            m = {"prev": prev, "until": time.time() + minutes * 60}
+            if _owners(old):
+                m["owners"] = _owners(old)     # a profile holding them too (notify_hold)
+            _save(_mute_file(), m)
             _toast_set(0)
         except OSError as e:
             return "bad", _m("couldn’t mute notifications ({error})", error=str(e)), 0, 0
@@ -1375,6 +1494,8 @@ def _maybe_notify(r, st, res, force=False):
     if nt.get("batterySaver", True) and battery_saver() and st not in ("bad", "decide"):
         want = False
     if not want or _quiet_now(nt) or (nt.get("noGame", True) and fullscreen_state()):
+        return
+    if st != "bad" and _profile_calm():   # a profile with "Calm StellarHub" on: only errors speak (3.0.0)
         return
     if rn.get("toast", True) is False and rn.get("tray", True) is False:
         return
@@ -1558,14 +1679,15 @@ def _enqueue(rid, routine, manual, reason):
     return True
 
 
-def _worker():
-    while not _stop.is_set():
+def _worker(stop=None):
+    stop = stop or _stop
+    while not stop.is_set():
         item = None
         with _lock:
-            if _queue:
+            if _queue and not stop.is_set():
                 item = _queue.pop(0)
         if not item:
-            _stop.wait(1)
+            stop.wait(1)
             continue
         rid, routine, manual, reason, _pr = item
         done = threading.Event()
@@ -1579,6 +1701,15 @@ def _worker():
         done.wait(timeout=24 * 3600)
 
 
+def _profile_calm():
+    """A profile (Gaming) with "Calm StellarHub" is on: runs wait as in full screen, and only errors notify (3.0.0)."""
+    try:
+        from . import profiles
+        return bool(profiles.calm())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _tick():
     # The whole check holds the lock: it reads state.json, changes it and saves it at the end, and run() (on a job
     # thread) records each run's "last" time and "try again tomorrow" in the same file. A run that ended in between
@@ -1589,6 +1720,7 @@ def _tick():
 
 def _tick_locked():
     restore_mute()
+    _run_tick_hooks()
     s = _settings()
     routines = [r for r in (s.get("autopilotRoutines") or []) if isinstance(r, dict)]
     if s.get("autopilotSchema") not in (None, 2):
@@ -1601,7 +1733,7 @@ def _tick_locked():
     known = {r.get("id") for r in routines}
     defer = st.setdefault("deferred", {})
     retry = st.setdefault("retry", {})
-    gaming = bool(nt.get("noGame", True)) and ctx.setdefault("full", fullscreen_state()) != 0
+    gaming = (bool(nt.get("noGame", True)) and ctx.setdefault("full", fullscreen_state()) != 0) or _profile_calm()
     if not gaming:                         # runs held back while something was in full screen
         for rid, why in list(defer.items()):
             defer.pop(rid)
@@ -1659,59 +1791,73 @@ def _tick_locked():
 
 
 def _weekly(st, nt, now):
-    """One notification with the whole week, on the chosen day after 18:00."""
-    if not nt.get("weekly", True) or now.weekday() != int(nt.get("weeklyDay", 6)) or now.hour < 18:
-        return
-    wk = now.strftime("%G-%V")
-    if st.get("weekly") == wk:
-        return
-    st["weekly"] = wk
-    since = time.time() - 7 * 86400
-    week = []
+    """Retired in 3.0.0: the weekly report (engine/weekly.py) replaces this notification, so nobody gets two. Its switch in
+    Scheduled Tasks > Notifications is the report's own (weeklyReport) and its day picker sets the report's day; what the
+    routines did becomes the report's "Scheduled tasks ran {n} times" line (week_counts). Silent, whatever the settings."""
+    return None
+
+
+def week_counts(since, until=None):
+    """What the routines did between since and until (epoch s), for the weekly report: runs (a run skipped because a
+    condition was not met is not one), GB freed, programs updated and, of those, drivers (Driver Updater steps), runs that
+    failed. A routine with "Include it in the weekly summary" off is left out."""
+    until = time.time() if until is None else until
+    off = {r.get("id") for r in (_settings().get("autopilotRoutines") or [])
+           if isinstance(r, dict) and isinstance(r.get("notify"), dict) and r["notify"].get("weekly") is False}
+    out = {"runs": 0, "gb": 0.0, "upd": 0, "drv": 0, "bad": 0}
     for e in log(200):
         try:
-            if datetime.fromisoformat(e["when"]).timestamp() >= since:
-                week.append(e)
-        except (KeyError, ValueError):
-            pass
-    if not week:
-        return
-    gb = sum(e.get("gb") or 0 for e in week)
-    upd = sum(e.get("upd") or 0 for e in week)
-    bad = sum(1 for e in week if e.get("st") == "bad")
-    parts = [_m("{n} run", n=1) if len(week) == 1 else _m("{n} runs", n=len(week))]
-    if gb >= .1:
-        parts.append(_m("{gb} GB freed", gb=_n1(gb)))
-    if upd:
-        parts.append(_m("{n} updated", n=upd))
-    if bad:
-        parts.append(_m("{n} with problems", n=bad))
-    _say_notify(tc("autopilot", "Scheduled tasks this week"), _sep().join(_txt(x) for x in parts))
+            ts = datetime.fromisoformat(e["when"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not since <= ts < until or e.get("st") == "skip" or e.get("rid") in off:
+            continue
+        out["runs"] += 1
+        out["gb"] += float(e.get("gb") or 0)
+        out["upd"] += int(e.get("upd") or 0)
+        out["bad"] += e.get("st") == "bad"
+        for step in e.get("steps") or []:
+            m = step[2] if isinstance(step, list) and len(step) > 2 else None
+            res = (m.get("v") or {}).get("result") if isinstance(m, dict) else None
+            if isinstance(res, dict) and res.get("t") == "{n} of {total} drivers installed":
+                out["drv"] += int((res.get("v") or {}).get("n") or 0)
+    out["drv"] = min(out["drv"], out["upd"])
+    out["gb"] = round(out["gb"], 2)
+    return out
 
 
-def _loop():
-    while not _stop.is_set():
+def _loop(stop=None):
+    stop = stop or _stop
+    while not stop.is_set():
         try:
             _tick()
         except Exception as e:
             print("[autopilot]", e)
-        _stop.wait(TICK)
+        stop.wait(TICK)
 
 
-def start():
-    """Starts the scheduler once (safe to call many times)."""
-    global _thread
+def start(join=2.0):
+    """Starts the scheduler once (safe to call many times, also right after stop()). After a stop() the old checking
+    thread is given up to `join` seconds to end (outside the lock: its last check takes it); whether it has or not, the
+    new threads run on a fresh stop flag, so there is only ever one scheduler and one worker taking routines."""
+    global _thread, _worker_thread, _stop
+    old = _thread
+    if old is not None and old.is_alive() and _stop.is_set() and old is not threading.current_thread():
+        old.join(join)
     with _lock:
-        if _thread and _thread.is_alive():
+        if _thread and _thread.is_alive() and not _stop.is_set():
             return status()
-        _stop.clear()
+        if _stop.is_set():
+            _stop = threading.Event()  # the old threads keep the set one
+        stop = _stop
         try:
             restore_mute()      # a mute left over from a previous run (the app closed before it ended)
         except Exception as e:
             print("[autopilot]", e)
-        _thread = threading.Thread(target=_loop, daemon=True, name="autopilot")
+        _thread = threading.Thread(target=_loop, args=(stop,), daemon=True, name="autopilot")
         _thread.start()
-        threading.Thread(target=_worker, daemon=True, name="autopilot-worker").start()
+        _worker_thread = threading.Thread(target=_worker, args=(stop,), daemon=True, name="autopilot-worker")
+        _worker_thread.start()
     return status()
 
 

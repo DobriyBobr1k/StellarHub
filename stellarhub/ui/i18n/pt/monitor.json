@@ -346,5 +346,15 @@
   "Could not restore the DNS: {msg}": "Não foi possível restaurar o DNS: {msg}",
   "Could not restore the DNS.": "Não foi possível restaurar o DNS.",
   "Wait until the current change finishes.": "Aguarde a alteração atual terminar.",
-  "Active": "Ativa"
+  "Active": "Ativa",
+  "According to Windows. This drive does not report SMART data (temperature, wear), which is normal for USB flash drives and memory cards.": "Segundo o Windows. Esta unidade não informa dados SMART (temperatura, desgaste), o que é normal em pen drives e cartões de memória.",
+  "{t} °C, warning at {max} °C": "{t} °C, alerta a {max} °C",
+  "Data written": "Dados gravados",
+  "Spare blocks": "Blocos reserva",
+  "Media errors": "Erros de mídia",
+  "whole processor": "processador inteiro",
+  "Windows has no energy meter for this processor, and reading its own power sensor needs a kernel driver, which StellarHub does not install.": "O Windows não tem um medidor de energia para este processador, e ler o próprio sensor de consumo dele exige um driver de kernel, que o StellarHub não instala.",
+  "According to Windows. Its SMART data (temperature, wear) could not be read.": "Segundo o Windows. Não foi possível ler os dados SMART (temperatura, desgaste).",
+  "The graphics built into the processor are the only ones in this PC, so the chart above is theirs.": "Os gráficos integrados ao processador são os únicos deste PC, então o gráfico acima é deles.",
+  "Built into the processor. It only draws a screen plugged into the motherboard; the dedicated GPU does the rest.": "Integrados ao processador. Só exibem uma tela conectada à placa-mãe; a GPU dedicada faz o resto."
 }

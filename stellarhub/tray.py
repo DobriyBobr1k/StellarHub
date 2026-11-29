@@ -275,6 +275,9 @@ class Tray:
             Item("panel", lambda i, it: a.tray_panel_toggle(), default=True, visible=False),
             Item(L("Open StellarHub"), lambda i, it: a.show_main()),
             Item(L("Always-on-top widget"), lambda i, it: a.widget_toggle(), checked=lambda it: a._widget is not None),
+            # 3.0.0 Profiles: checked while on; a click on the checked one goes back to Normal
+            Item(L("Gaming profile"), lambda i, it: self.profile("gaming"), checked=lambda it: self.profile_on() == "gaming"),
+            Item(L("Quiet profile"), lambda i, it: self.profile("quiet"), checked=lambda it: self.profile_on() == "quiet"),
             Menu.SEPARATOR,
             Item(L("Live Monitor"), go("monitor")),
             Item(L("Optimize everything"), go("optimizer", "overview")),
@@ -284,17 +287,38 @@ class Tray:
             Item(L("Turn on administrator mode"), lambda i, it: self.to_admin(), visible=lambda it: not a.info()["admin"]),
             Item(L("Settings"), lambda i, it: (a.show_main(), a._js("SH.go('settings')"))),
             Menu.SEPARATOR,
-            Item(L("Quit StellarHub"), lambda i, it: a.quit()),
+            # its own thread: quit() may ask "still running, quit anyway?" in a message box, and a box opened inside
+            # the menu's handler on the tray thread took no clicks, and froze this menu until it was answered
+            Item(L("Quit StellarHub"), lambda i, it: threading.Thread(target=a.quit, name="tray-quit").start()),
         )
         self.icon = _crisp_icon_class(pystray.Icon)("StellarHub", icon_image(), "StellarHub", menu)
         threading.Thread(target=self.icon.run, daemon=True, name="tray").start()
 
+    @staticmethod
+    def profile_on():
+        try:
+            from .engine import profiles
+            return profiles.active()
+        except Exception:
+            return "normal"
+
+    def profile(self, name):
+        """The menu's "Gaming profile" / "Quiet profile": on, or back to Normal when it already is. Its own thread (closing
+        apps takes a few seconds); when apps would close, the main window asks first (profiles.request)."""
+        from .engine import profiles
+        target = "normal" if profiles.active() == name else name
+        threading.Thread(target=profiles.request, args=(target,), daemon=True, name="tray-profile").start()
+
     def to_admin(self):
         """The menu's "Turn on administrator mode". While something the user started still runs here, nothing is asked
         (relaunch_admin answers "busy") and the menu said nothing at all: now a notification says why."""
-        if self.api.relaunch_admin() == "busy":
+        r = self.api.relaunch_admin()
+        if r == "busy":
             from .i18n import tr
             self.notify(tr("Something you started is still running. Open as administrator when it finishes."))
+        elif r == "isolated":
+            from .i18n import tr
+            self.notify(tr("A test copy of StellarHub doesn't open as administrator."))
 
     def notify(self, text, title="StellarHub", on_click=None):
         """on_click: what a click on this notification does (it replaces the previous one's; None: nothing)."""

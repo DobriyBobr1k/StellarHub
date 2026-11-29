@@ -136,7 +136,7 @@ class SoundFiles(unittest.TestCase):
         self.assertEqual((t["percent_step"]["steps"], t["percent_step"]["gap"]), (9, 85))
         # the Benchmark score: the step goes with the paint of the number (rollNumber), never on its own
         bench = read("js", "modules", "benchmark.js")
-        self.assertIn("SH.rollNumber(sc, fmtInt(p * 100) + '%', { percent: p * 100 })", bench)
+        self.assertIn("SH.rollNumber(sc, SH.fmtPct(p * 100), { percent: p * 100 })", bench)
         self.assertNotIn("SH.sound.percent", bench)
         self.assertNotIn("percent:", re.search(r"Object\.assign\(sound, \{(.*?)\n\}\);", read("js", "core.js"), re.S).group(1))
         for ev in ("toggle_on", "toggle_off"):
@@ -379,7 +379,7 @@ class Translations(unittest.TestCase):
         keys |= {"Notification sound"}
         keys |= {"Sound", "Change the sound volume"}
         self.assertGreaterEqual(len(keys), 14)
-        for lang in ("es", "pt", "it", "fr", "zh", "ja"):
+        for lang in ("es", "pt", "it", "fr", "zh", "ja", "ru"):
             d = {}
             folder = os.path.join(UI, "i18n", lang)
             for f in os.listdir(folder):
@@ -534,7 +534,9 @@ class HoverSounds(unittest.TestCase):
     def test_the_tray_panel_has_its_hover_and_click(self):
         src = read("js", "tray-panel.js")
         self.assertIn("SH.sound(b.matches('.ft .ico') ? 'hover_soft' : 'hover', { visible: true })", src)
-        self.assertIn("b.id !== 'quit' && b.dataset.a !== 'widget') SH.sound('click', { visible: true })", src)
+        self.assertIn("b.id !== 'quit' && b.dataset.a !== 'widget' && b.dataset.a !== 'profile') SH.sound('click', { visible: true })", src)
+        # the Gaming profile switch (3.0.0) has its own toggle_on / toggle_off instead of the click
+        self.assertIn("SH.sound(on ? 'toggle_off' : 'toggle_on', { visible: true })", src)
 
 
 # core.js + sounds.js in Node: a tiny event bus for window/document, a Web Audio stand-in that "plays" every buffer,
@@ -818,6 +820,12 @@ class Wiring(unittest.TestCase):
           SH.state.view = 'drivers'; LOADERS = [loader()]; await tick(900); r.nextScan = SH.sound.looping;
           LOADERS = []; await tick(300);
           SH.state.settings.soundTasks = false; LOADERS = [loader()]; await tick(900); r.tasksOff = SH.sound.looping;
+          SH.state.settings.soundTasks = true; LOADERS = []; await tick(300);
+          /* a profile with Calm StellarHub: the sonar stops and does not start again until it ends */
+          LOADERS = [loader()]; await tick(900); r.calmBefore = SH.sound.looping;
+          SH.emit('profile', { active: 'gaming', calm: true }); await tick(30); r.calmStops = SH.sound.looping;
+          await tick(900); r.calmStays = SH.sound.looping;
+          SH.emit('profile', { active: 'normal' }); await tick(900); r.calmEnds = SH.sound.looping;
           out(r);
         """)
         self.assertEqual(out["early"], 0)                    # not before 400 ms
@@ -844,6 +852,7 @@ class Wiring(unittest.TestCase):
         self.assertFalse(out["bEnd"])
         self.assertTrue(out["nextScan"])
         self.assertFalse(out["tasksOff"])
+        self.assertEqual([out["calmBefore"], out["calmStops"], out["calmStays"], out["calmEnds"]], [True, False, False, True])
 
     def test_a_switch_says_on_or_off_even_when_its_handler_shows_a_toast(self):
         """Scheduled Tasks' routine switch shows "turned on/off" toasts: the plain toast's sound used to come first and

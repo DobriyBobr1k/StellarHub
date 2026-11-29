@@ -10,7 +10,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UI = os.path.join(ROOT, "stellarhub", "ui")
-LANGS = ["es", "pt", "it", "fr", "zh", "ja"]
+LANGS = ["es", "pt", "it", "fr", "zh", "ja", "ru"]
 STR = r"""('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.|\$(?!\{))*`)"""
 ESC = {"n": "\n", "'": "'", '"': '"', "`": "`", "\\": "\\", "t": "\t"}
 
@@ -125,6 +125,18 @@ class Keys(unittest.TestCase):
                 if v and (PH(key) != PH(v) or TAGS(key) != TAGS(v)):
                     bad.append(k)
             self.assertEqual(bad, [], lang)
+
+    def test_every_language_has_flag_and_engine_code(self):
+        """Every language in i18n.js has an SVG flag in shell.js (the language picker draws one for each) and the
+        same code, in the same order, in stellarhub/i18n.py."""
+        from stellarhub import i18n as py_i18n
+        with open(os.path.join(UI, "js", "i18n.js"), encoding="utf-8") as fh:
+            js_codes = re.findall(r"\['([a-z]{2})'", re.search(r"const LANGS = \[(.*?)\];", fh.read(), re.S).group(1))
+        with open(os.path.join(UI, "js", "shell.js"), encoding="utf-8") as fh:
+            flags = re.search(r"const FLAGS = \{(.*?)\n\};", fh.read(), re.S).group(1)
+        self.assertEqual(js_codes, list(py_i18n.CODES))
+        self.assertEqual(sorted(re.findall(r"^\s*([a-z]{2}):\s*\(\)\s*=>", flags, re.M)), sorted(js_codes))
+        self.assertEqual(LANGS, js_codes[1:])
 
 
 if __name__ == "__main__":

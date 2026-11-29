@@ -33,7 +33,7 @@ function notesHTML(md) {
 }
 
 /* ---------- the dialog ---------- */
-const orb = `<svg viewBox="0 0 24 24" fill="none" class="su-logo"><path d="M1.8 12.6A10.2 3 0 0 1 22.2 12.6" transform="rotate(-20 12 12.6)" style="stroke:var(--accent2)" stroke-opacity=".55" stroke-width="1.3"/><circle cx="12" cy="12.6" r="5.2" style="fill:var(--accent)"/><path d="M22.2 12.6A10.2 3 0 0 1 1.8 12.6" transform="rotate(-20 12 12.6)" style="stroke:var(--accent2)" stroke-width="1.3"/><circle class="su-moon" cx="19.6" cy="4.4" r="1.5" style="fill:var(--accent2)"/></svg>`;
+const orb = `<svg viewBox="0 0 24 24" fill="none" class="su-logo"><path d="M1.8 12.6A10.2 3 0 0 1 22.2 12.6" transform="rotate(-20 12 12.6)" style="stroke:var(--brand2)" stroke-opacity=".55" stroke-width="1.3"/><circle cx="12" cy="12.6" r="5.2" style="fill:var(--brand)"/><path d="M22.2 12.6A10.2 3 0 0 1 1.8 12.6" transform="rotate(-20 12 12.6)" style="stroke:var(--brand2)" stroke-width="1.3"/><circle class="su-moon" cx="19.6" cy="4.4" r="1.5" style="fill:var(--brand2)"/></svg>`;
 const mb = n => n ? (n / 1048576 >= 10 ? Math.round(n / 1048576) : SH.fmt1(n / 1048576)) + ' MB' : '';
 const day = d => { const v = Date.parse(d); return isNaN(v) ? '' : new Date(v).toLocaleDateString(SH.i18n.locale, { day: 'numeric', month: 'long', year: 'numeric' }); };
 
@@ -109,8 +109,13 @@ const WHY = { hash: () => t("The download did not match the fingerprint publishe
   signature: () => t("This update isn't signed by StellarHub's author, so it wasn't installed."),
   admin: () => t('Installing for all users needs administrator rights.'), source: () => t('This copy runs from the source code.') };
 
+/* something the user started still runs (an install queue, a driver install, a cleanup): the update closes
+   StellarHub when it is ready, which would cut that off, so it waits for it (as the administrator relaunch does) */
+const userBusy = () => SH.activity.list().some(a => a.user && !a.bg);
 async function start() {
-  if (running) return; running = true;
+  if (running) return;
+  if (userBusy()) { SH.toast(t('Something you started is still running. Update when it finishes.'), { kind: 'warning' }); return; }
+  running = true;
   progressView(); stepTo('download'); bar(0, true);
   let r;
   try { r = await SH.engine('selfupdate', 'start'); } catch (e) { failView(e.message); return; }
@@ -216,16 +221,54 @@ async function check(manual) {
      turned off, the version skipped, an update of their own running */
   if (!manual && quiet(r)) {
     clearTimeout(stageT);
-    stageT = setTimeout(() => { stageT = 0; const st = state.settings; if (!running && st.autoUpdate !== false && st.skipVersion !== r.latest && quiet(r)) stage(r); }, Math.max(0, STAGE_AFTER - (Date.now() - bootAt)));
+    /* (3.0.0) while a profile has Calm StellarHub on (state.fxPaused) it waits, and starts a minute after it ends */
+    const later = () => { stageT = 0; const st = state.settings; if (running || st.autoUpdate === false || st.skipVersion === r.latest || !quiet(r)) return;
+      if (state.fxPaused) { const off = SH.on('profile', () => { if (!state.fxPaused) { off(); clearTimeout(stageT); stageT = setTimeout(later, 60000); } }); return; }
+      stage(r); };
+    stageT = setTimeout(later, Math.max(0, STAGE_AFTER - (Date.now() - bootAt)));
     return r;
   }
   if (manual || (kindOf(r.current, r.latest) !== 'patch' && state.settings.skipVersion !== r.latest)) { if (!box) { open(r); SH.sound('update_available'); } }
   return r;
 }
+/* ---------- what's new: a big version (X.0.0) tells, in its own words and in the interface language, what it brings ----------
+   The same points as its release notes (the update window of the version before shows those, from GitHub). They show
+   once, in a mini sheet, on the first start after updating to it; other versions keep the toast with a link. */
+const WHATS_NEW = {
+  '3.0.0': () => [
+    [t('Light mode'), t('StellarHub now follows Windows’ light or dark setting by itself, or you pick one in Settings > Appearance. Each theme has a daylight version of its own: Star chart, Dawn and Zenith.')],
+    [t('Health over time'), t('Tap System health on Home to see how your disks, free space, temperatures, startup and battery are doing over the weeks, in plain words. It only speaks up when something is really getting worse.')],
+    [t('Gaming profile'), t('One click in the top bar or the tray: best performance, the apps you chose closed, notifications quiet and StellarHub calm. One more click puts everything back exactly as it was. There’s a Quiet profile for battery too.')],
+    [t('Weekly report'), t('Once a week, a short summary: what was cleaned, updated and fixed, how your PC’s health is trending, and one useful tip. You can turn it off in Settings > General.')],
+    [t('Calmer and lighter'), t('StellarHub pauses its own background work while you play, and the new features add nothing that runs in the background. Plus many fixes.')],
+  ],
+};
+const verKey = v => String(v || '').replace(/^v/, '').trim();
+const hasNews = v => !!WHATS_NEW[verKey(v)];
+function whatsNew(v) {
+  const k = verKey(v), f = WHATS_NEW[k]; if (!f || !SH.minisheet) return null;
+  const url = `${REL}/tag/v${k}`;
+  return SH.minisheet.open({ id: 'whatsnew', icon: 'sparkle', title: t('StellarHub {v} is here', { v: k }),
+    sub: state.codename ? `${state.codename} · ${t("What's new")}` : t("What's new"),
+    body(el) { el.innerHTML = `<ul class="ms-list ms-news">${f().map(([h, p]) => `<li><b>${esc(h)}</b>${esc(p)}</li>`).join('')}</ul>`; },
+    actions: [{ label: t('See the full release notes'), ghost: true, icon: 'external', run: () => SH.call('open_url', url).then(r => { if (r === undefined) window.open(url); }) },
+      { label: t('Close'), pri: true }] });
+}
+/* the window may still be hidden in the tray (opened with Windows): the sheet waits until it is on screen */
+let onScreen = null;
+SH.on('shown', d => { onScreen = !!(d && d.shown); });
+SH.on('window', d => { if (d) onScreen = !!d.shown; });
+function whenShown(fn) {
+  if (onScreen !== false) { fn(); return; }
+  const off = SH.on('window', d => { if (d && d.shown) { off(); setTimeout(fn, 400); } });
+}
 async function afterUpdate() {
   let n; try { n = await SH.engine('selfupdate', 'after_update'); } catch { return; }
   if (!n) return;
-  if (n.ok) {
+  if (n.ok && hasNews(n.to)) {
+    whenShown(() => { if (whatsNew(n.to)) SH.sound('update_installed'); });
+    if (n.route && n.route !== 'home' && SH.MODS.some(m => m.id === n.route)) setTimeout(() => SH.go(n.route), 500);
+  } else if (n.ok) {
     SH.toast(t('StellarHub was updated to {v}', { v: n.to }), { kind: 'update_installed', ms: 10000, action: { label: t("What's new"), run: () => SH.call('open_url', `${REL}/tag/v${n.to}`) } });
     if (n.route && n.route !== 'home' && SH.MODS.some(m => m.id === n.route)) setTimeout(() => SH.go(n.route), 500);
   } else SH.toast(t("The update to {v} couldn't be installed. You are still on {now}.", { v: n.to, now: n.now }), { kind: 'error' });
@@ -260,5 +303,5 @@ SH.on('boot', () => {
 /* for screenshots in the browser (sample mode) */
 const demo = () => open({ current: '0.4.0', latest: '0.5.0', date: new Date().toISOString(), size: 20355523, mode: 'task',
   notes: '### ✦ New\n\n- **Updates by themselves**: StellarHub checks GitHub when it opens.\n- A radar in Privacy & Security.\n\n### ⚙ Fixes\n\n- App Hangar no longer waits forever when an installer leaves a process running.\n- The keyboard test no longer reports chatter when you type fast.' });
-SH.selfUpdate = { check, open, demo, paintSettings, kindOf, progressDemo: () => { demo(); running = true; progressView(); stepTo('download'); bar(.42); $('#suNow', box).textContent = t('Downloading, {got} of {total}', { got: '8.2 MB', total: '19 MB' }); } };
+SH.selfUpdate = { check, open, demo, paintSettings, kindOf, whatsNew, hasNews, progressDemo: () => { demo(); running = true; progressView(); stepTo('download'); bar(.42); $('#suNow', box).textContent = t('Downloading, {got} of {total}', { got: '8.2 MB', total: '19 MB' }); } };
 })();

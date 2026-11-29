@@ -204,7 +204,7 @@ const API = {
   /* scan with progress: onProgress({files, path, frac, rate}) */
   async scan(onProgress) {
     if (await isReal()) {
-      const job = SH.job('storage', 'scan', [ST.target], { onProgress: m => { if (m.kind === 'progress') onProgress({ files: m.data.files || 0, path: m.text, frac: m.pct, rate: m.data.rate, exact: m.data.exact, method: m.data.method, unit: m.data.unit }); } });
+      const job = SH.job('storage', 'scan', [ST.target], { onProgress: m => { if (m.kind === 'progress') onProgress({ files: m.data.files || 0, path: m.text, frac: m.pct, rate: m.data.rate, exact: m.data.exact, method: m.data.method, unit: m.data.unit, fastOff: !!m.data.fast_off }); } });
       ST.job = job;
       try {
         const r = await job; ST.info = r.info; NODES.clear(); TREE = adopt(r.root, null);
@@ -213,11 +213,11 @@ const API = {
       } finally { ST.job = null; }
     }
     const t = mockTree(); const dirs = t.all.filter(n => n.dir && n.size > 200 * MB);
-    const dur = 2300, t0 = performance.now();
+    const dur = 2300, t0 = performance.now(), fastOff = /[?&]slowscan=1\b/.test(location.search);   /* ?slowscan=1: the fast mode's fallback note */
     while (true) {
       if (ST.cancelMock) { ST.cancelMock = false; throw Object.assign(new Error('cancelled'), { cancelled: true }); }
       const k = Math.min(1, (performance.now() - t0) / dur); const e = 1 - Math.pow(1 - k, 1.6);
-      onProgress({ files: Math.round(t.fc * e), path: pathOf(dirs[Math.min(dirs.length - 1, Math.floor(k * dirs.length))]), frac: e });
+      onProgress({ files: Math.round(t.fc * e), path: pathOf(dirs[Math.min(dirs.length - 1, Math.floor(k * dirs.length))]), frac: e, fastOff });
       if (k >= 1) break; await wait(50);
     }
     return t;
@@ -269,7 +269,7 @@ async function paintIcons(root) {
   if (left && want.length) setTimeout(() => paintIcons(root), 200);
 }
 const fmtB = b => SH.fmtBytes(b);
-const pct = v => (v * 100 < 0.1 ? '<' + fmt1(.1) : fmt1(v * 100)) + '%';
+const pct = v => (v * 100 < 0.1 ? '<' + fmt1(.1) : fmt1(v * 100)) + SH.PCT_SP + '%';
 const fmtDate = t => new Date(t).toLocaleDateString(SH.i18n.locale, { day: 'numeric', month: 'short', year: 'numeric' });
 
 /* ---------------- treemap ---------------- */
@@ -323,14 +323,26 @@ const VPR = () => ({ x: MARGIN, y: MARGIN, w: Math.max(0, TM.vp.w - MARGIN * 2),
 const mapR = (r, s, d) => ({ x: d.x + (r.x - s.x) * d.w / s.w, y: d.y + (r.y - s.y) * d.h / s.h, w: r.w * d.w / s.w, h: r.h * d.h / s.h });
 function relayout() { if (!TM.cur || !TM.vp.w) return; const L = layout(TM.cur, VPR()); TM.leaves = L.leaves; TM.rects = L.rects; TM.tops = L.tops; TM.dirty = true; }
 let hatch = null;
+/* the map's own colors besides the file types: label plates, their text, the hover and selection outlines, the free
+   space hatch and the scan veil. Dark as always; light mode reads them from the tokens (filled in on 'look', below). */
+const TMC = { plate: 'rgba(6,10,20,.82)', text: '#E8EDF6', sub: '#9EABC3', sel: '#fff', hatch: '#151C2B', hatchLine: 'rgba(158,190,240,.09)', freeEdge: 'rgba(158,190,240,.18)', freeChip: '#3A4660', veil: 'rgba(6,10,20,.6)', veil0: 'rgba(6,10,20,0)' };
+const TMC_DARK = { ...TMC };
+function mapColors() {
+  const cs = getComputedStyle(document.documentElement), v = n => cs.getPropertyValue(n).trim();
+  if (document.documentElement.dataset.mode !== 'light') { Object.assign(TMC, TMC_DARK); return; }
+  const rgb = h => { const m = /^#([0-9a-f]{6})$/i.exec(h); return m ? [0, 2, 4].map(i => parseInt(m[1].slice(i, i + 2), 16)).join(',') : '243,246,251'; };
+  const vd = rgb(v('--void'));
+  Object.assign(TMC, { plate: `rgba(${rgb(v('--deep'))},.92)`, text: v('--ink') || '#0E1626', sub: v('--mute') || '#475570', sel: v('--ink') || '#0E1626',
+    hatch: '#E3E8F0', hatchLine: 'rgba(30,55,100,.12)', freeEdge: 'rgba(30,55,100,.22)', freeChip: '#C3CCDB', veil: `rgba(${vd},.6)`, veil0: `rgba(${vd},0)` });
+}
 function fillLeaf(ctx, n, x, y, w, h, a) {
   if (w <= .2 || h <= .2 || a <= .01) return;
   const t = typeOf(n); const hi = TM.hiLock || TM.hiType;
   ctx.globalAlpha = a * (hi && t !== hi ? .12 : 1);
   if (n.free) {
-    if (!hatch) { const c = document.createElement('canvas'); c.width = c.height = 10; const g = c.getContext('2d'); g.fillStyle = '#151C2B'; g.fillRect(0, 0, 10, 10); g.strokeStyle = 'rgba(158,190,240,.09)'; g.lineWidth = 1.2; g.beginPath(); g.moveTo(-2, 12); g.lineTo(12, -2); g.stroke(); hatch = ctx.createPattern(c, 'repeat'); }
+    if (!hatch) { const c = document.createElement('canvas'); c.width = c.height = 10; const g = c.getContext('2d'); g.fillStyle = TMC.hatch; g.fillRect(0, 0, 10, 10); g.strokeStyle = TMC.hatchLine; g.lineWidth = 1.2; g.beginPath(); g.moveTo(-2, 12); g.lineTo(12, -2); g.stroke(); hatch = ctx.createPattern(c, 'repeat'); }
     ctx.fillStyle = hatch; ctx.fillRect(x + .5, y + .5, w - 1, h - 1);
-    ctx.strokeStyle = 'rgba(158,190,240,.18)'; ctx.lineWidth = 1; ctx.strokeRect(x + 1, y + 1, w - 2, h - 2); return;
+    ctx.strokeStyle = TMC.freeEdge; ctx.lineWidth = 1; ctx.strokeRect(x + 1, y + 1, w - 2, h - 2); return;
   }
   const si = n.dir ? 4 : (n.group ? 2 : Math.abs(n.id) % 3);
   if (w > 7 && h > 7) {
@@ -385,22 +397,22 @@ function draw(now) {
       const w1 = ctx.measureText(label).width, w2 = ctx.measureText(sz).width;
       const maxW = t.r.w - 16; if (maxW < 40) continue;
       const tw = Math.min(maxW, w1 + w2 + 26);
-      ctx.globalAlpha = la * .78; ctx.fillStyle = 'rgba(6,10,20,.82)';
+      ctx.globalAlpha = la * .78; ctx.fillStyle = TMC.plate;
       roundRect(ctx, t.r.x + 6, t.r.y + 6, tw, 22, 7); ctx.fill();
-      ctx.globalAlpha = la; ctx.fillStyle = '#E8EDF6';
+      ctx.globalAlpha = la; ctx.fillStyle = TMC.text;
       let lab = label;
       if (w1 + 16 > tw) { while (lab.length > 2 && ctx.measureText(lab + '…').width + 16 > tw) lab = lab.slice(0, -1); lab += '…'; }
-      ctx.fillText(lab, t.r.x + 14, t.r.y + 17); ctx.fillStyle = '#9EABC3'; if (w1 + w2 + 26 <= maxW) ctx.fillText(sz, t.r.x + 22 + w1, t.r.y + 17);
+      ctx.fillText(lab, t.r.x + 14, t.r.y + 17); ctx.fillStyle = TMC.sub; if (w1 + w2 + 26 <= maxW) ctx.fillText(sz, t.r.x + 22 + w1, t.r.y + 17);
     }
   }
   ctx.globalAlpha = 1;
   if (TM.hoverTop) { const r = TM.rects.get(TM.hoverTop.id); if (r) { ctx.strokeStyle = getAcc2(); ctx.lineWidth = 2; ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2); } }
   const hl = TM.hover && TM.rects.get(TM.hover.id);
-  if (hl && TM.hover !== TM.hoverTop) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.strokeRect(hl.x + .75, hl.y + .75, Math.max(1, hl.w - 1.5), Math.max(1, hl.h - 1.5)); }
-  if (TM.sel && TM.sel !== TM.hover) { const r = TM.rects.get(TM.sel.id); if (r) { ctx.setLineDash([4, 3]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.strokeRect(r.x + .75, r.y + .75, Math.max(1, r.w - 1.5), Math.max(1, r.h - 1.5)); ctx.setLineDash([]); } }
+  if (hl && TM.hover !== TM.hoverTop) { ctx.strokeStyle = TMC.sel; ctx.lineWidth = 1.5; ctx.strokeRect(hl.x + .75, hl.y + .75, Math.max(1, hl.w - 1.5), Math.max(1, hl.h - 1.5)); }
+  if (TM.sel && TM.sel !== TM.hover) { const r = TM.rects.get(TM.sel.id); if (r) { ctx.setLineDash([4, 3]); ctx.strokeStyle = TMC.sel; ctx.lineWidth = 1.5; ctx.strokeRect(r.x + .75, r.y + .75, Math.max(1, r.w - 1.5), Math.max(1, r.h - 1.5)); ctx.setLineDash([]); } }
 }
 let acc2 = '#9ED6FF'; const getAcc2 = () => acc2;
-SH.on('look', () => { acc2 = getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim() || '#9ED6FF'; TM.dirty = true; });
+SH.on('look', () => { acc2 = getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim() || '#9ED6FF'; mapColors(); hatch = null; TM.baseL = null; TM.dirty = true; });
 function roundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
 tickers.add((dt, now) => {
   if (state.view !== ID || curTab !== 'map' || !TM.ctx) return;
@@ -524,9 +536,10 @@ function renderMap(el) {
         <button class="btn sm ghost" data-up>${ic('up')}${T('Up one level')}</button></div>
       <div class="st-cvw pan" data-asm data-nofade><canvas></canvas><div class="st-tip"></div>
         <div class="st-scan"><div class="st-sbox">
-          <div class="st-dial"><div class="st-rg"><i class="st-tr"></i><i class="st-hv r"><i></i></i><i class="st-hv l"><i></i></i><i class="st-co"></i></div>
+          <div class="st-dial"><div class="st-rg"><i class="st-tk"></i><svg class="st-av" viewBox="0 0 190 190" aria-hidden="true"><circle cx="95" cy="95" r="91" pathLength="100" transform="rotate(-90 95 95)"/></svg><i class="st-co"></i></div>
             <div class="st-sv"><b class="st-sn">0</b><span>${T('files read')}</span></div></div>
           <div class="st-sp faint">${T('Preparing the scan…')}</div><div class="st-ss muted">&nbsp;</div>
+          <div class="st-fn faint">${ic('info')}<span>${T('Fast mode unavailable on this drive: reading folder by folder')}</span></div>
           <button class="btn sm ghost st-cancel" data-cancel>${ic('x')}${T('Cancel')}</button></div></div>
         <div class="st-idle"></div>
       </div>
@@ -629,7 +642,7 @@ function hoverAt(x, y, moved) {
   if (hit && hit !== TM.tickHit && moved && performance.now() - (TM.wheelAt || -1e9) > 250) { TM.tickHit = hit; SH.sound('map_hover'); }
   if (hit && hit.free) {
     const dk = API.disk();
-    tip.innerHTML = `<b>${T('Free space')}</b><span class="faint">${T("What's still unused on the drive")}</span><span><i style="background:#3A4660"></i>${T('{size}, {pct} of the drive', { size: fmtB(hit.size), pct: pct(hit.size / dk.total) })}</span>`;
+    tip.innerHTML = `<b>${T('Free space')}</b><span class="faint">${T("What's still unused on the drive")}</span><span><i style="background:${TMC.freeChip}"></i>${T('{size}, {pct} of the drive', { size: fmtB(hit.size), pct: pct(hit.size / dk.total) })}</span>`;
   } else if (hit) {
     const t = typeOf(hit);
     tip.innerHTML = `<b>${esc(hit.name)}</b><span class="faint">${wp(pathOf(hit.parent || hit))}</span><span><i style="background:${T_(t).c}"></i>${T('{size}, {pct} of {name}', { size: fmtB(hit.size), pct: pct(hit.size / TM.cur.size), name: esc(TM.cur === TM.root ? targetName() : TM.cur.name) })}</span>`;
@@ -721,13 +734,14 @@ function setPathText(el, s) {
 /* animated scan: a ring with the real progress; when it finishes, the ring shrinks into the center and the map
    opens from there with a soft wave (everything used to pop in place at once) */
 let scanProg = null;
-/* ring fill, 0 to 1: two half discs turned by transform behind a ring mask (see storage.css), so the arc grows on the compositor.
-   The transitions are slightly longer than the gap between updates and linear, so the fill glides instead of stepping. */
+/* ring fill, 0 to 1: one stroke whose dash offset (pathLength 100) glides, behind the ring mask (see storage.css). One value
+   drives the whole arc, so it is always a single arc from 12 o'clock, whatever the jumps between updates. The transition is
+   slightly longer than the gap between updates and linear, so the fill glides instead of stepping. */
 function setArc(dial, p, instant) {
   if (!dial) return; p = Math.max(0, Math.min(1, p || 0));
-  const hs = $$('.st-hv>i', dial); if (instant) hs.forEach(e => e.style.transition = 'none');
-  hs[0].style.transform = `rotate(${(-180 + 360 * Math.min(p, .5)).toFixed(2)}deg)`; hs[1].style.transform = `rotate(${(360 * Math.max(0, p - .5)).toFixed(2)}deg)`;
-  if (instant) { void dial.offsetWidth; hs.forEach(e => e.style.transition = ''); }
+  const c = $('.st-av circle', dial); if (!c) return; if (instant) c.style.transition = 'none';
+  c.style.strokeDashoffset = (100 - 100 * p).toFixed(3);
+  if (instant) { void dial.offsetWidth; c.style.transition = ''; }
 }
 /* user: the user started it (the caller already played scan_start in the click); the scan on entering the Map stays silent */
 async function runScan(user) {
@@ -740,7 +754,8 @@ async function runScan(user) {
   const mapEl = el && $('.st-map', el); if (mapEl) mapEl.classList.remove('idle');
   if (sc) {
     sc.classList.remove('done'); sc.classList.add('busy');
-    $$('.st-dial, .st-sp, .st-ss, .st-cancel', sc).forEach(x => { x.getAnimations().forEach(a => a.cancel()); });
+    $$('.st-dial, .st-sp, .st-ss, .st-fn, .st-cancel', sc).forEach(x => { x.getAnimations().forEach(a => a.cancel()); });
+    $('.st-fn', sc).classList.remove('on');
     SH.rollNumber($('.st-sn', sc), 0, { plain: true }); setPathText($('.st-sp', sc), T('Preparing the scan…')); $('.st-ss', sc).innerHTML = '&nbsp;';
     anim(sc, [{ opacity: 0, transform: 'scale(.97)' }, { opacity: 1, transform: 'none' }], { d: 380, e: EASE.out });
   }
@@ -748,7 +763,7 @@ async function runScan(user) {
   if (TM.ready) { TM.ready = false; TM.dirty = true; }
   const dial = sc && $('.st-dial', sc); if (dial) { dial.classList.remove('fin', 'det'); setArc(dial, 0, true); }
   let last = 0, lastT = performance.now(), shown = 0, t;
-  const spEl = sc && $('.st-sp', sc), unitEl = sc && $('.st-sv span', sc); if (unitEl) unitEl.textContent = T('files read');
+  const spEl = sc && $('.st-sp', sc), unitEl = sc && $('.st-sv span', sc), fnEl = sc && $('.st-fn', sc); if (unitEl) unitEl.textContent = T('files read');
   try {
     t = await API.scan(p => {
       scanProg = { files: p.files, frac: p.frac || 0, unit: p.unit }; paintScanWait();
@@ -756,6 +771,8 @@ async function runScan(user) {
       if (!sc) return;
       SH.rollNumber($('.st-sn', sc), p.files, { tick: true }); setPathText(spEl, p.path || ' ');
       if (unitEl && p.unit) { const u = p.unit === 'entries' ? T('entries read') : T('files read'); if (unitEl.textContent !== u) unitEl.textContent = u; }
+      /* the NTFS file table could not be read (the engine's log says why): the folder walker starts over from 0, slower */
+      if (p.fastOff && fnEl && !fnEl.classList.contains('on')) { fnEl.classList.add('on'); shown = 0; }
       if (dial && p.frac > 0) { shown = Math.max(shown, p.frac); dial.classList.add('det'); setArc(dial, shown); }
       const now = performance.now();
       if (now - lastT > 500) {
@@ -799,12 +816,12 @@ async function runScan(user) {
   if (sc) {
     sc.classList.remove('busy');
     $('.st-ss', sc).textContent = T('{files} files in {dirs} folders', { files: fmtInt(t.fc), dirs: fmtInt(t.dirs) });
-    const dial = $('.st-dial', sc), rest = $$('.st-sp, .st-ss, .st-cancel', sc);
+    const dial = $('.st-dial', sc), rest = $$('.st-sp, .st-ss, .st-fn, .st-cancel', sc);
     rest.forEach(x => anim(x, [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translate3d(0,6px,0)' }], { d: 260, delay: 160 }));
     dial.classList.add('fin');
     anim(dial, [{ transform: 'scale(1)', opacity: 1 }, { transform: 'scale(.5)', opacity: 0 }], { d: 520, delay: 220, e: EASE.io });
     const finish = () => { if (TM.scanning || sc.classList.contains('done')) return; sc.classList.add('done'); [dial, ...rest, sc].forEach(x => x.getAnimations().forEach(a => a.cancel())); };
-    anim(sc, [{ backgroundColor: 'rgba(6,10,20,.6)' }, { backgroundColor: 'rgba(6,10,20,0)' }], { d: 700, delay: 260 }).finished.then(finish).catch(() => {});
+    anim(sc, [{ backgroundColor: TMC.veil }, { backgroundColor: TMC.veil0 }], { d: 700, delay: 260 }).finished.then(finish).catch(() => {});
     setTimeout(finish, 1400); /* in case the window is hidden and the animations don't advance */
   }
   setTimeout(() => { if (!lay) { TM.A = null; TM.labelA.t = 1; TM.dirty = true; } /* the side panels in their own frames, so none of them makes the reveal skip */ renderCrumbs(true); requestAnimationFrame(() => { renderInfo(); requestAnimationFrame(() => { renderLegend(); prefetch(TM.cur); }); }); }, 340 * SH.motion());
@@ -1011,10 +1028,10 @@ async function renderBig(el) {
     anim(row, [{ opacity: 1, transform: 'none', height: h + 'px' }, { opacity: 0, transform: 'translate3d(30px,0,0)', height: h + 'px', offset: .5 }, { opacity: 0, transform: 'translate3d(30px,0,0)', height: '0px', paddingTop: '0px', paddingBottom: '0px' }], { d: 440 })
       .finished.then(() => { row.remove(); total2(); }).catch(() => {});
     if (perm) {
-      SH.logActivity(T('{name} deleted permanently', { name: n.name }), { sub: T('{size} freed', { size: fmtB(n.size) }), ic: 'trash', go: ID, tab: 'largest' });
+      SH.logActivity(T('{name} deleted permanently', { name: n.name }), { sub: T('{size} freed', { size: fmtB(n.size) }), ic: 'trash', go: ID, tab: 'largest', x: { k: 'freed', b: n.size } });
       SH.toast(T('{name} deleted permanently.', { name: n.name })); return;
     }
-    SH.logActivity(T('{name} sent to the Recycle Bin', { name: n.name }), { sub: T('{size} freed', { size: fmtB(n.size) }), ic: 'trash', go: ID, tab: 'largest' });
+    SH.logActivity(T('{name} sent to the Recycle Bin', { name: n.name }), { sub: T('{size} freed', { size: fmtB(n.size) }), ic: 'trash', go: ID, tab: 'largest', x: { k: 'freed', b: n.size } });
     SH.toast(T('{name} sent to the Recycle Bin.', { name: n.name }), { action: { label: T('Undo'), sound: 'undo', run: async () => {
       const rr = await fromTrash(path); if (!rr || !rr.ok) { SH.toast((rr && rr.error) || T("Couldn't restore it."), { kind: 'error' }); return; }
       BIG.removed.delete(id); const l = $('.st-blist', el); const before = new Map($$('.st-br', l).map(r => [r.dataset.big, r.getBoundingClientRect().top])); el._paint();
@@ -1145,7 +1162,7 @@ async function cleanGroups(groups, el) {
   }
   if (failed.length) { const why = failed.find(Boolean) || T('in use'); SH.toast(failed.length > 1 ? T("{n} copies couldn't be moved: {why}", { n: failed.length, why }) : T("1 copy couldn't be moved: {why}", { why }), { kind: 'warning' }); }
   if (!moved.length) return;
-  SH.logActivity(T('Duplicate copies sent to the Recycle Bin'), { sub: T('{size} freed', { size: fmtB(freed) }), ic: 'copy', go: ID, tab: 'duplicates' });
+  SH.logActivity(T('Duplicate copies sent to the Recycle Bin'), { sub: T('{size} freed', { size: fmtB(freed) }), ic: 'copy', go: ID, tab: 'duplicates', x: { k: 'freed', b: freed } });
   SH.toast(T('{size} sent to the Recycle Bin.', { size: fmtB(freed) }), { ms: 7000, action: { label: T('Undo'), sound: 'undo', run: async () => {
     let back = 0; for (const p of moved) { const r = await fromTrash(p); if (r && r.ok) back++; }
     groups.forEach(d => { moved.forEach(p => d.gone && d.gone.delete(p)); d.done = false; const b = $(`[data-dgo="${d.id}"]`, el); if (b) b.classList.remove('done'); const g = $(`[data-dg="${d.id}"]`, el); if (g) { g.style.display = ''; g.getAnimations().forEach(a => a.cancel()); anim(g, [{ opacity: 0, transform: 'scale(.97)' }, { opacity: 1, transform: 'none' }], { d: 400, e: EASE.spring }); } });
@@ -1172,7 +1189,7 @@ async function deleteForGood(items, el) {
   updDups(el, 500);
   if (failed.length) SH.toast(T("{n} copies couldn't be deleted: {why}", { n: failed.length, why: failed.find(Boolean) || T('in use') }), { kind: 'warning' });
   if (!n) return;
-  SH.logActivity(T('Duplicate copies deleted permanently'), { sub: T('{size} freed', { size: fmtB(freed) }), ic: 'copy', go: ID, tab: 'duplicates' });
+  SH.logActivity(T('Duplicate copies deleted permanently'), { sub: T('{size} freed', { size: fmtB(freed) }), ic: 'copy', go: ID, tab: 'duplicates', x: { k: 'freed', b: freed } });
   SH.toast(T('{size} deleted permanently.', { size: fmtB(freed) }), { ms: 7000 });
 }
 

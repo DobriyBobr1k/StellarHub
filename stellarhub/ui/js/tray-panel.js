@@ -12,14 +12,28 @@ const VITALS = [
   ['ram', t('Memory'), v => [ok(v.ram) ? SH.fmt1(v.ram) : '—', 'GB'], v => ok(v.ram) && v.ramTotal ? v.ram / v.ramTotal : 0, v => v.ramTotal && v.ram / v.ramTotal > .9],
   ['battery', t('Battery'), v => [ok(v.battery) ? Math.round(v.battery) : '—', '%'], v => (v.battery || 0) / 100, v => !v.charging && v.battery < 15],
 ];
+/* a name too long for its quarter of the panel ("Процессор", "Видеокарта", "Carte graphique") takes the widget's short
+   one; the full name stays as the tile's tooltip */
+const SHORT = { cpu: 'CPU', gpu: 'GPU' };
+function fitLabels() {
+  VITALS.forEach(([k, n]) => {
+    const el = $(`.vt[data-k="${k}"]`), s = el && $('span', el); if (!s) return;
+    s.textContent = n; el.title = n;
+    if (!SHORT[k]) return;
+    const r = document.createRange(); r.selectNodeContents(s);   /* sub-pixel: 56.6 px of text in 56.5 px shows "…" */
+    if (r.getBoundingClientRect().width > s.getBoundingClientRect().width) s.textContent = SHORT[k];
+  });
+}
 
 function build() {
   $('#vit').innerHTML = VITALS.map(([k, n]) => `<div class="vt" data-k="${k}"><span>${n}</span><b>—</b><div class="bar"><u></u></div></div>`).join('');
+  fitLabels(); if (document.fonts) document.fonts.ready.then(fitLabels);  /* measured again in the interface's font */
   const mods = SH.MODS.filter(m => m.id !== 'home');
   $('#capL').textContent = t('Modules');
   $('#mods').innerHTML = mods.map(m => `<button data-m="${m.id}" title="${m.name}" aria-label="${m.name}">${ic(m.icon)}</button>`).join('');
   $('#qa').innerHTML = [
     ['widget', 'monitor', t('Always-on-top widget'), '<span class="toggle" id="wTog"><i></i></span>'],
+    ['profile', 'pfgame', t('Gaming profile'), '<span class="toggle" id="pfTog"><i></i></span>'],
     ['optimize', 'sparkle', t('Optimize everything'), ''],
     ['updates', 'download', t('Check for updates'), ''],
     ['disk', 'storage', t('Analyze the disk'), ''],
@@ -28,12 +42,17 @@ function build() {
   $('#settings').innerHTML = ic('gear'); $('#settings').title = t('Settings');
   $('#quit').innerHTML = ic('power'); $('#quit').title = t('Quit StellarHub');
 }
+/* the Gaming profile row (3.0.0): its switch follows the engine (SH.emit('profile') reaches every window) */
+SH.icons.add({ pfgame: '<path d="M7 7h10a4.5 4.5 0 0 1 4.4 5.4l-.9 4.2a2.6 2.6 0 0 1-4.3 1.4L14 16h-4l-2.2 2.9a2.6 2.6 0 0 1-4.3-1.4l-.9-4.2A4.5 4.5 0 0 1 7 7z"/><path d="M8 10v3M6.5 11.5h3M15.5 10.5h.01M17.5 12.5h.01"/>' });
+const paintProfile = () => { const tog = $('#pfTog'); if (tog) tog.classList.toggle('on', state.profile === 'gaming'); };
+SH.on('profile', paintProfile);
+SH.engine('profiles', 'state').then(s => { if (s && s.active) SH.emit('profile', s); }).catch(() => {});
 
 /* no battery (desktop): its tile goes away once real telemetry says so, and the other three share the row */
 const noBattery = v => !SH.tele.simulated && !ok(v.battery) && !(SH.PC && SH.PC.real && SH.PC.components.some(c => c.id === 'battery'));
 function paint(v) {
   const nb = noBattery(v), vit = $('#vit');
-  if (vit && vit.dataset.nb !== String(nb)) { vit.dataset.nb = String(nb); const b = $('.vt[data-k="battery"]', vit); if (b) b.hidden = nb; vit.style.gridTemplateColumns = nb ? 'repeat(3,1fr)' : ''; }
+  if (vit && vit.dataset.nb !== String(nb)) { vit.dataset.nb = String(nb); const b = $('.vt[data-k="battery"]', vit); if (b) b.hidden = nb; vit.style.gridTemplateColumns = nb ? 'repeat(3,1fr)' : ''; fitLabels(); }
   VITALS.forEach(([k, , val, frac, hot]) => {
     const el = $(`.vt[data-k="${k}"]`); if (!el) return;
     const [a, u] = val(v); el.querySelector('b').innerHTML = a === '—' ? '—' : `${a}<small>${u}</small>`;
@@ -80,7 +99,7 @@ document.addEventListener('pointerover', e => {
 }, { passive: true });
 document.addEventListener('click', e => {
   const b = e.target.closest('button');
-  if (b && !b.disabled && e.isTrusted && e.detail > 0 && b.id !== 'quit' && b.dataset.a !== 'widget') SH.sound('click', { visible: true });
+  if (b && !b.disabled && e.isTrusted && e.detail > 0 && b.id !== 'quit' && b.dataset.a !== 'widget' && b.dataset.a !== 'profile') SH.sound('click', { visible: true });
 }, true);
 document.addEventListener('click', e => {
   const m = e.target.closest('.mods button'); if (m) { go(m.dataset.m); return; }
@@ -92,6 +111,16 @@ document.addEventListener('click', e => {
       a.dataset.busy = '1'; a.setAttribute('aria-busy', 'true');
       SH.call('widget_toggle').then(open => { const tog = $('#wTog'); if (tog) tog.classList.toggle('on', !!open); if (open !== undefined) SH.sound(open ? 'widget_on' : 'widget_off', { visible: true }); })
         .catch(() => {}).finally(() => { delete a.dataset.busy; a.removeAttribute('aria-busy'); });
+      return;
+    }
+    if (act === 'profile') {
+      /* Gaming on (the main window asks first when apps would close: the engine shows it) or back to Normal */
+      if (a.dataset.busy) return;
+      const on = state.profile === 'gaming', tog = $('#pfTog');
+      a.dataset.busy = '1'; a.setAttribute('aria-busy', 'true');
+      SH.sound(on ? 'toggle_off' : 'toggle_on', { visible: true }); if (tog) tog.classList.toggle('on', !on);
+      SH.call('engine_job', 'profiles', 'apply', [on ? 'normal' : 'gaming', true]).catch(() => {})
+        .finally(() => setTimeout(() => { delete a.dataset.busy; a.removeAttribute('aria-busy'); paintProfile(); }, 1500));
       return;
     }
     if (act === 'optimize') go('optimizer', 'overview');
@@ -109,9 +138,8 @@ addEventListener('keydown', e => { if (e.key === 'Escape') SH.call('panel_hide')
    SH.lookChanged on a theme/accent/animation change) and every time it is shown. A language change reloads it. */
 function applyLook() {
   const st = state.settings, root = document.documentElement;
-  if (st.accent) root.style.setProperty('--accent', st.accent);
-  if (st.accent2) root.style.setProperty('--accent2', st.accent2);
   if (st.theme) root.dataset.theme = st.theme;
+  SH.applyMode({ noEngine: true });  /* light or dark and the toned accents, as in the main window (core.js) */
   if (st.intensity) root.style.setProperty('--f', SH.FACT[st.intensity] / (st.animSpeed || 1));
 }
 SH.lookChanged = async () => { await SH.loadSettings(); applyLook(); };

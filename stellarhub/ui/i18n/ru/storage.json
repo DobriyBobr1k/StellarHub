@@ -214,5 +214,6 @@
   "The map shows the result of a new scan: it reads every folder again, so it is always current. Nothing is changed.": "Карта показывает результат нового анализа: каждая папка считывается заново, поэтому данные всегда актуальны. Ничего не изменяется.",
   "The scan reads every folder and draws a map of the drive: the bigger the block, the more space it takes. Nothing is changed.": "Анализ считывает каждую папку и строит карту диска: чем больше блок, тем больше места он занимает. Ничего не изменяется.",
   "Read them as administrator": "Читать от имени администратора",
-  "to read the system folders Windows keeps from normal mode.": "чтобы прочитать системные папки, скрытые Windows в обычном режиме."
+  "to read the system folders Windows keeps from normal mode.": "чтобы прочитать системные папки, скрытые Windows в обычном режиме.",
+  "Fast mode unavailable on this drive: reading folder by folder": "Быстрый режим недоступен на этом диске: чтение папка за папкой"
 }

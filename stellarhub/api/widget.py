@@ -34,7 +34,7 @@ class WidgetApi:
         self._widget = webview.create_window(
             tr("StellarHub widget"), url=str(Path(config.UI_DIR) / "widget.html"), js_api=self,
             width=w, height=h, x=x, y=y, frameless=True, easy_drag=True, on_top=True, min_size=(120, 30),
-            resizable=False, background_color=config.BG, focus=False,
+            resizable=False, background_color=config.bg(winmgr.is_light()), focus=False,
         )
         wref = self._widget
         self._widget.events.closed += lambda: self._widget_gone(wref)
@@ -57,7 +57,9 @@ class WidgetApi:
             winmgr.tool_window_style(hwnd)
         except Exception as e:
             print("widget style:", e)
-        winmgr.keep_topmost(hwnd, lambda: self._widget is w and not self._quitting)
+        # (_quit_started, not _quitting: Windows signing out sets that one, and a sign-out called off left the widget
+        # no longer kept on top for the rest of the session)
+        winmgr.keep_topmost(hwnd, lambda: self._widget is w and not self._quit_started)
 
     def _widget_saved_pos(self, w):
         """Where the widget was left: (x, y) in logical px for create_window, or None when there is nothing saved or

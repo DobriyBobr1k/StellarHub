@@ -83,12 +83,12 @@ html[data-int=min] #v-updater .btn.u-busy svg{animation-duration:2.4s}
 /* selection bar */
 #v-updater .u-list .u-selbar{position:static;margin:0 4px 10px;flex:none}
 #v-updater .u-selbar{display:none;align-items:center;gap:var(--sp-sm);position:sticky;top:0;z-index:4;margin-bottom:12px;padding:8px 8px 8px 16px;border-radius:var(--r-m);
-  background:color-mix(in oklab,var(--deep) 94%,var(--accent));border:1px solid color-mix(in oklab,var(--accent) 40%,transparent);box-shadow:0 14px 34px -18px rgba(0,0,0,.8)}
+  background:color-mix(in oklab,var(--deep) 94%,var(--accent));border:1px solid color-mix(in oklab,var(--accent) 40%,transparent);box-shadow:0 14px 34px -18px color-mix(in srgb,var(--shade) 80%,transparent)}
 #v-updater .u-selbar.on{display:flex}
 #v-updater .u-selbar b{font-weight:500}
 
 /* context menu */
-#v-updater .u-menu{position:absolute;z-index:30;min-width:240px;padding:6px;border-radius:var(--r-m);background:var(--deep);border:1px solid var(--line2);box-shadow:0 24px 60px -20px rgba(0,0,0,.85);transform-origin:90% 0}
+#v-updater .u-menu{position:absolute;z-index:30;min-width:240px;padding:6px;border-radius:var(--r-m);background:var(--deep);border:1px solid var(--line2);box-shadow:0 24px 60px -20px color-mix(in srgb,var(--shade) 85%,transparent);transform-origin:90% 0}
 #v-updater .u-menu button{width:100%;height:36px;display:flex;align-items:center;gap:var(--sp-sm);padding:0 10px;border-radius:var(--r-s);color:var(--mute);font-size:var(--fs-sm);text-align:left;white-space:nowrap;transition:background-color calc(120ms*var(--f)),color calc(120ms*var(--f))}
 #v-updater .u-menu button:hover{background:var(--raise2);color:var(--ink)}
 #v-updater .u-menu svg{width:var(--ic-m);height:var(--ic-m)}
@@ -128,6 +128,23 @@ html[data-int=min] #v-updater .btn.u-busy svg{animation-duration:2.4s}
 #v-updater .u-qt b{display:block;font-weight:500;font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #v-updater .u-qs{display:block;font-size:var(--fs-cap);color:var(--mute);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #v-updater .u-qrow.st-fail .u-qs{color:var(--bad);white-space:normal}
+/* a failed update: the sentence and the hint wrap inside the row (long app and process names too); the actions and
+   the technical details sit under them */
+#v-updater .u-qrow.st-fail{align-items:start}
+#v-updater .u-qrow.st-fail .u-qi{padding-top:2px}
+#v-updater .u-qmsg,#v-updater .u-qhint{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;overflow-wrap:anywhere;line-height:1.4}
+#v-updater .u-qhint{color:var(--mute);margin-top:2px}
+#v-updater .u-qfx{display:flex;flex-wrap:wrap;align-items:center;gap:4px var(--sp-sm);margin-top:6px}
+#v-updater .u-qfx .btn{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+#v-updater .u-qlink{background:none;border:0;padding:2px 0;font:inherit;font-size:var(--fs-cap);color:var(--accent);cursor:pointer;text-decoration:underline;text-underline-offset:2px;text-decoration-color:transparent;transition:color calc(167ms*var(--f)),text-decoration-color calc(167ms*var(--f))}
+#v-updater .u-qlink:hover{color:var(--ink);text-decoration-color:currentColor}
+/* one label column for every row (subgrid), so "Занято процессом" or "Code de l'installateur" no longer shifts its value */
+#v-updater .u-qdet{display:grid;grid-template-columns:max-content minmax(0,1fr);column-gap:var(--sp-sm);row-gap:3px;margin-top:6px;padding:8px 10px;border-radius:var(--r-s);background:var(--raise);color:var(--mute)}
+#v-updater .u-qdet>span{grid-column:1/-1}
+#v-updater .u-qdet>span:not(.u-qfx){display:grid;grid-template-columns:subgrid}
+#v-updater .u-qdet em{font-style:normal;color:var(--faint)}
+#v-updater .u-qdet code{font-size:var(--fs-cap);color:var(--ink);overflow-wrap:anywhere;user-select:text}
+#v-updater .u-qdet .u-qfx{margin-top:2px}
 #v-updater .u-qrow.st-admin .u-qs{color:var(--warn)}
 #v-updater .u-qrow.st-done .u-qs{color:var(--ok)}
 #v-updater .u-qbar{height:3px;border-radius:var(--r-xs);background:var(--raise2);margin-top:6px;overflow:hidden}
@@ -267,6 +284,8 @@ html[data-int=min] #v-updater .u-qrow.st-inst .u-qbar>span{animation:none}
 #v-updater .u-range{flex:1;max-width:520px;padding-top:6px}
 #v-updater .u-24{position:relative;height:10px;border-radius:var(--r-s);background:var(--raise2);margin-bottom:26px}
 #v-updater .u-band{position:absolute;left:0;top:0;bottom:0;width:100%;transform-origin:0 50%;border-radius:var(--r-s);background:linear-gradient(90deg,var(--accent),color-mix(in oklab,var(--accent) 60%,var(--accent2)))}
+/* light mode: one hue, deep to light (the toned coral and ice would meet in a muddy middle) */
+html[data-mode=light] #v-updater .u-band{background:linear-gradient(90deg,var(--accent),color-mix(in oklab,var(--accent) 60%,var(--brand)))}
 #v-updater .u-24 i{position:absolute;top:16px;transform:translateX(-50%);font-style:normal;font-size:var(--fs-cap);color:var(--faint)}
 #v-updater .u-24 i:first-of-type{transform:none}
 #v-updater .u-24 i:last-of-type{transform:translateX(-100%)}
@@ -331,8 +350,8 @@ html[data-int=min] #v-updater .u-qrow.st-inst .u-qbar>span{animation:none}
 #v-updater .u-nurl{list-style:none;margin-left:-14px}
 
 /* confirm several installs */
-#v-updater .u-confirm{position:absolute;inset:-6px -30px 0;z-index:40;display:grid;place-items:center;background:rgba(3,5,11,.55);backdrop-filter:blur(4px)}
-#v-updater .u-cbox{width:min(520px,92%);padding:22px 22px 18px;background:var(--deep);border-color:var(--line2);box-shadow:0 40px 100px -30px rgba(0,0,0,.9)}
+#v-updater .u-confirm{position:absolute;inset:-6px -30px 0;z-index:40;display:grid;place-items:center;background:color-mix(in srgb,var(--scrim) 55%,transparent);backdrop-filter:blur(4px)}
+#v-updater .u-cbox{width:min(520px,92%);padding:22px 22px 18px;background:var(--deep);border-color:var(--line2);box-shadow:0 40px 100px -30px color-mix(in srgb,var(--shade) 90%,transparent)}
 #v-updater .u-cbox h3{font:500 var(--fs-h3) var(--display);letter-spacing:-.015em;margin-bottom:8px}
 #v-updater .u-cbox>p{font-size:var(--fs-sm);line-height:1.5}
 #v-updater .u-clist{margin:14px 0 18px;display:flex;flex-direction:column;gap:var(--sp-xs);max-height:260px;overflow:auto}
