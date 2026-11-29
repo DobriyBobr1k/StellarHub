@@ -139,7 +139,7 @@
   "{drive} drive, {a} MB/s read": "Диск {drive}, чтение {a} MB/s",
   "Pick a drive and a file size, then run the test. Bigger files are less flattered by the drive cache.": "Выберите диск и размер файла, затем запустите тест. На результат при проверке больших файлов кэш диска влияет меньше.",
   "{n} IOPS": "{n} IOPS",
-  "{n} µs": "{n} µs",
+  "{n} µs": "{n} мкс",
   "Drive": "Диск",
   "{size} test file": "Тестовый файл размером {size}",
   "Access time": "Время доступа",
