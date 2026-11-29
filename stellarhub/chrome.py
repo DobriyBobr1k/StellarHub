@@ -2,6 +2,7 @@
 Windows' own loops are used (WM_NCLBUTTONDOWN with HTCAPTION / HTLEFT...) so moving and resizing
 are as smooth as in a normal window."""
 import ctypes
+import threading
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
@@ -9,6 +10,11 @@ dwmapi = ctypes.windll.dwmapi
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 
 WM_NCLBUTTONDOWN = 0x00A1
+WM_SETICON = 0x0080
+ICON_SMALL, ICON_BIG = 0, 1
+IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
+SM_CXICON, SM_CXSMICON = 11, 49
+_ICONS = []  # HICONs the window keeps using: never freed for the life of the process
 HT = {"move": 2, "w": 10, "e": 11, "n": 12, "nw": 13, "ne": 14, "s": 15, "sw": 16, "se": 17}
 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR = 33, 34
 ROUND, NO_ROUND = 2, 1
@@ -23,6 +29,22 @@ def _dwm(hwnd, attr, value):
         dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), 4)
     except Exception:
         pass
+
+
+def _crisp_icons(hwnd, path):
+    """WM_SETICON with the hand-tuned frame for the taskbar's own size (System.Drawing's Icon picks one frame and
+    Windows scales it). LoadImage reads the .ico, whose frames are PNG, which System.Drawing.Icon cannot use."""
+    u32 = ctypes.WinDLL("user32")  # own instance: the shared one carries chrome's own prototypes
+    load = u32.LoadImageW
+    load.restype = ctypes.c_void_p
+    load.argtypes = (ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_int, ctypes.c_int, ctypes.c_uint)
+    u32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    for which, metric in ((ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)):
+        size = u32.GetSystemMetrics(metric) or (32 if which == ICON_BIG else 16)
+        h = load(None, path, IMAGE_ICON, size, size, LR_LOADFROMFILE)
+        if h:
+            _ICONS.append(h)
+            u32.SendMessageW(hwnd, WM_SETICON, which, h)
 
 
 class Chrome:
@@ -74,6 +96,31 @@ class Chrome:
             self.form.Resize += EventHandler(self._on_resize)
             if start_max:
                 self._maximize()
+        self._ui(go)
+        # off the start path: drawing the .ico costs ~0.5 s the first time, and the window must not wait for it
+        threading.Thread(target=self._load_icon, daemon=True, name="window-icon").start()
+
+    def _load_icon(self):
+        try:
+            from . import icon
+            self.set_icon(icon.ensure_ico())
+        except Exception as e:
+            print("window icon:", e)  # Python's icon is a cosmetic loss, never a reason not to start
+
+    def set_icon(self, path):
+        """StellarHub's own icon on the taskbar button, Alt-Tab and the window. System.Drawing keeps it through a
+        handle recreation; the WM_SETICONs after it use the frame drawn for the taskbar's exact size."""
+        def go():
+            try:
+                import clr
+                clr.AddReference("System.Drawing")
+                from System.Drawing import Icon
+                self.form.ShowIcon = True  # a frameless window draws no caption: this only makes the icon stick
+                self._icon = Icon(path)
+                self.form.Icon = self._icon
+                _crisp_icons(self.hwnd, path)
+            except Exception as e:
+                print("window icon:", e)
         self._ui(go)
 
     def _on_resize(self, sender, args):
